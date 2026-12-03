@@ -331,15 +331,20 @@ func installService() error {
 	defer manager.Disconnect()
 	configuration := mgr.Config{ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, DisplayName: serviceDisplayName, Description: serviceDescription, StartType: mgr.StartAutomatic, ErrorControl: mgr.ErrorNormal, DelayedAutoStart: true, SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED}
 	service, err := manager.OpenService(serviceName)
-	created := false
-	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+	created := errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST)
+	switch {
+	case created:
 		service, err = manager.CreateService(serviceName, executable, configuration)
-		created = err == nil
-	} else if err == nil {
-		err = updateInstalledService(service, configuration, executable)
-	}
-	if err != nil {
-		return err
+		if err != nil {
+			return fmt.Errorf("create Soha Network Service: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("open Soha Network Service for update: %w", err)
+	default:
+		if err := updateInstalledService(service, configuration, executable); err != nil {
+			_ = service.Close()
+			return fmt.Errorf("update Soha Network Service: %w", err)
+		}
 	}
 	defer service.Close()
 	if created {

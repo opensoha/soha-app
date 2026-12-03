@@ -396,6 +396,11 @@ jobs:
             }
             $installedBinary = Join-Path $installDirectory 'soha-app.exe'
             $installedServiceBinary = Join-Path $installDirectory 'soha-app-service.exe'
+            $updatedService = Get-CimInstance Win32_Service -Filter "Name='SohaNetworkService'"
+            $quotedServicePath = '"' + $installedServiceBinary + '"'
+            if ($null -eq $updatedService -or $updatedService.PathName -ne $quotedServicePath) {
+              throw 'Upgrade did not register the new quoted Soha Network Service executable path'
+            }
             $status = & $installedServiceBinary install-check
             if ($LASTEXITCODE -ne 0 -or ($status | ConvertFrom-Json).state -ne 'awaiting_enrollment') {
               throw 'Upgraded service did not reach bootstrap readiness'
