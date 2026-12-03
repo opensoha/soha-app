@@ -85,7 +85,8 @@ Function .onInit
     ${EndIf}
     ${GetParameters} $0
     ClearErrors
-    ${GetOptions} "$0" "/SERVER=" $Server
+    ; GetOptions uses the first option character as the delimiter.
+    ${GetOptions} " $0" " /SERVER=" $Server
     IfErrors no_server_option
     StrCmp $Server "" 0 no_server_option
     SetErrorLevel 2
