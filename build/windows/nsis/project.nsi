@@ -43,6 +43,23 @@ ShowUninstDetails show
 Var Stage
 Var Server
 Var Active
+Var SetupStep
+
+!macro ReportSetupFailure Detail
+    Push $1
+    Push $2
+    Push $3
+    Push $4
+    StrCpy $2 "${Detail}$\r$\n"
+    System::Call 'kernel32::GetStdHandle(i -12) p .r1'
+    System::Call 'kernel32::lstrlenW(w r2) i .r3'
+    IntOp $3 $3 * 2
+    System::Call 'kernel32::WriteFile(p r1, w r2, i r3, *i .r4, p 0) i'
+    Pop $4
+    Pop $3
+    Pop $2
+    Pop $1
+!macroend
 
 !macro LockSetup FailureMessage
     ; Keep the NSIS shell integration and the SCM switch in one writer.
@@ -50,6 +67,7 @@ Var Active
     Pop $1
     ${If} $0 P= 0
     ${OrIf} $1 = 183
+        !insertmacro ReportSetupFailure "The setup mutex could not be acquired (Win32 status $1)."
         SetErrorLevel 1
         Abort "${FailureMessage}"
     ${EndIf}
@@ -76,14 +94,17 @@ no_server_option:
 FunctionEnd
 
 Function CreatePrivateStage
+    StrCpy $SetupStep "reserve a staging path"
     ClearErrors
     GetTempFileName $Stage "$PROGRAMFILES64"
     IfErrors stage_failed
     Delete "$Stage"
     ; NSIS is a 32-bit process. Supply a non-inheritable SECURITY_ATTRIBUTES
     ; containing a protected administrative DACL at creation time.
+    StrCpy $SetupStep "prepare the staging security descriptor"
     System::Call 'advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", i 1, *p .r2, p 0) i .r0'
     StrCmp $0 0 stage_failed
+    StrCpy $SetupStep "create the protected staging directory"
     System::Call '*(i 12, p r2, i 0) p .r3'
     System::Call 'kernel32::CreateDirectoryW(w "$Stage", p r3) i .r0'
     System::Free $3
@@ -91,10 +112,13 @@ Function CreatePrivateStage
     StrCmp $0 0 stage_failed
     ; NSIS creates payload files with the token's default owner. Select the
     ; built-in Administrators SID before extracting executable files.
+    StrCpy $SetupStep "open the installer access token"
     System::Call 'advapi32::OpenProcessToken(p -1, i 0x0080, *p .r4) i .r0'
     StrCmp $0 0 stage_failed
+    StrCpy $SetupStep "resolve the Administrators SID"
     System::Call 'advapi32::ConvertStringSidToSidW(w "S-1-5-32-544", *p .r2) i .r0'
     StrCmp $0 0 close_token
+    StrCpy $SetupStep "set the installer token owner"
     System::Call '*(p r2) p .r3'
     System::Call 'advapi32::SetTokenInformation(p r4, i 4, p r3, i 4) i .r0'
     System::Free $3
@@ -104,6 +128,7 @@ close_token:
     StrCmp $0 0 stage_failed
     Return
 stage_failed:
+    !insertmacro ReportSetupFailure "The installer could not $SetupStep."
     SetErrorLevel 1
     Abort "$(SetupFailed)"
 FunctionEnd
@@ -158,6 +183,7 @@ start_helper:
     Call RemovePrivateStage
     StrCmp $0 "0" service_ready
     DetailPrint "$Active"
+    !insertmacro ReportSetupFailure "Installation helper returned $0. $Active"
     SetErrorLevel 1
     Abort "$(SetupFailed)"
 service_ready:
@@ -183,6 +209,7 @@ Section "uninstall"
     Pop $1
     StrCmp $0 "0" service_removed
     DetailPrint "$1"
+    !insertmacro ReportSetupFailure "Removal helper returned $0. $1"
     SetErrorLevel 1
     Abort "$(RemovalFailed)"
 service_removed:

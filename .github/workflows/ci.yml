@@ -357,8 +357,10 @@ jobs:
           $rendererLog = Join-Path $env:LOCALAPPDATA 'OpenSoha\Soha\logs\soha.log'
           $appProcess = $null
           try {
-            $install = Start-Process -FilePath $installers[0].FullName -ArgumentList '/S /SERVER=https://soha-ci.example.invalid' -Wait -PassThru
+            $installerErrors = Join-Path $env:RUNNER_TEMP 'soha-nsis-install-stderr.txt'
+            $install = Start-Process -FilePath $installers[0].FullName -ArgumentList '/S /SERVER=https://soha-ci.example.invalid' -RedirectStandardError $installerErrors -Wait -PassThru
             if ($install.ExitCode -ne 0) {
+              Get-Content -Encoding Unicode -LiteralPath $installerErrors | ForEach-Object { Write-Host "NSIS: $_" }
               throw "NSIS installer exited with $($install.ExitCode)"
             }
             $installDirectory = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenSohaSoha').InstallLocation
