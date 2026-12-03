@@ -45,15 +45,17 @@ class FakePlatform:
         elif args[0] in ("stop", "disable"):
             self.current.update(ActiveState="inactive", MainPID="0")
 
-    def remove_profile(self, profile_id, pid):
+    def cleanup_local(self, binary):
         if self.cleanup_error:
             raise RuntimeError("cleanup pending")
-        self.calls.append(("remove_profile", profile_id, pid))
+        if self.current["MainPID"] != "0":
+            raise RuntimeError("service still running")
+        self.calls.append(("cleanup-local", binary))
 
-    def ready(self, pid):
+    def ready(self, pid, bootstrap=False):
         if pid != 123:
             raise RuntimeError("untrusted peer")
-        self.calls.append(("ready", pid))
+        self.calls.append(("ready-managed" if bootstrap else "ready", pid))
 
 
 class PackagingTests(unittest.TestCase):
@@ -118,9 +120,11 @@ class PackagingTests(unittest.TestCase):
         self.install()
         self.selections()
         self.install()
-        self.assertNotIn(("remove_profile", "profile-1", 123), self.platform.calls)
+        cleanup = ("cleanup-local", self.manager.path(manage.BINARY))
+        self.assertNotIn(cleanup, self.platform.calls)
         self.manager.uninstall()
-        self.assertIn(("remove_profile", "profile-1", 123), self.platform.calls)
+        stop = self.platform.calls.index(("disable", "--now", manage.UNIT))
+        self.assertEqual(self.platform.calls[stop + 1], cleanup)
         self.assertFalse((self.root / manage.BINARY).exists())
         self.assertFalse((self.root / manage.UNIT_PATH).exists())
         self.assertTrue((self.root / manage.STATE / "eap-state.json").exists())
@@ -177,14 +181,31 @@ class PackagingTests(unittest.TestCase):
         self.assertTrue((self.root / manage.PENDING_INSTALL).is_file())
         self.install()
         self.assertFalse((self.root / manage.PENDING_INSTALL).exists())
-        self.assertNotIn(("remove_profile", "profile-1", 123), self.platform.calls)
+        cleanup = ("cleanup-local", self.manager.path(manage.BINARY))
+        self.assertNotIn(cleanup, self.platform.calls)
         self.manager.uninstall()
-        self.assertIn(("remove_profile", "profile-1", 123), self.platform.calls)
+        self.assertIn(cleanup, self.platform.calls)
         self.assert_credentials_preserved()
 
     def test_unconfigured_package_does_not_activate_a_service(self):
         self.assertEqual(self.platform.calls, [])
         self.assertFalse((self.root / manage.BINARY).exists())
+
+    def test_explicit_bootstrap_binds_uid_and_reuses_protected_state(self):
+        with self.assertRaisesRegex(RuntimeError, "different mode"):
+            self.manager.configure_bootstrap(1000)
+        self.config_path.unlink()
+        self.manager.configure_bootstrap(1000)
+        before = self.config_path.read_bytes()
+        self.manager.configure_bootstrap(1000)
+        with self.assertRaisesRegex(RuntimeError, "different mode"):
+            self.manager.configure_bootstrap(1001)
+        self.assertEqual(self.config_path.stat().st_mode & 0o777, 0o600)
+        self.install()
+        self.assertIn("CapabilityBoundingSet=CAP_CHOWN CAP_SYS_PTRACE", self.manager.path(manage.UNIT_PATH).read_text())
+        self.manager.uninstall()
+        self.assertIn(("ready-managed", 123), self.platform.calls)
+        self.assertEqual(self.config_path.read_bytes(), before)
 
     def test_install_rejects_unsupported_unknown_unit_or_bad_version(self):
         for mode in ("unsupported", "external", "version"):
@@ -223,15 +244,27 @@ class PackagingTests(unittest.TestCase):
         self.install()
         self.selections()
         self.platform.current.update(MainPID="0", ActiveState="inactive")
-        with self.assertRaises(RuntimeError):
+        self.platform.cleanup_error = True
+        with self.assertRaisesRegex(RuntimeError, "cleanup pending"):
             self.manager.uninstall()
         self.assertTrue((self.root / manage.BINARY).exists())
-        self.platform.current.update(MainPID="123", ActiveState="active")
-        self.platform.cleanup_error = True
-        with self.assertRaises(RuntimeError):
-            self.manager.uninstall()
         self.assertTrue((self.root / manage.UNIT_PATH).exists())
+        self.assertTrue((self.root / manage.RECEIPT).exists())
+        self.assertTrue((self.root / manage.STATE / "eap-state.json").exists())
+        self.platform.cleanup_error = False
+        self.manager.uninstall()
+        self.assertIn(("cleanup-local", self.manager.path(manage.BINARY)), self.platform.calls)
         self.assert_credentials_preserved()
+
+    def test_uninstall_verifies_installed_helper_before_stopping(self):
+        self.install()
+        binary = self.manager.path(manage.BINARY)
+        binary.write_bytes(b"unowned replacement")
+        calls = list(self.platform.calls)
+        with self.assertRaisesRegex(RuntimeError, "refusing removal"):
+            self.manager.uninstall()
+        self.assertEqual(self.platform.calls, calls)
+        self.assertEqual(binary.read_bytes(), b"unowned replacement")
 
     def test_unowned_path_symlink_and_packaged_drift_are_rejected(self):
         key = self.root / manage.STATE / "control-key.pem"
@@ -321,7 +354,7 @@ class PackagingTests(unittest.TestCase):
             connection.getsockopt.return_value = struct.pack("3i", pid, uid, 0)
             with mock.patch.object(manage.socket, "socket", return_value=connection), mock.patch.object(manage.socket, "SO_PEERCRED", 17, create=True):
                 with self.assertRaises(RuntimeError):
-                    manage.Platform().remove_profile("profile-1", 123)
+                    manage.Platform().ready(123)
             connection.sendall.assert_not_called()
 
 

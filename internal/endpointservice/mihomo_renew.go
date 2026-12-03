@@ -156,9 +156,9 @@ func (e *CoordinatedExecutor) RenewProjection(ctx context.Context, desired Confi
 			return fail()
 		}
 		next := cloneMihomoConfiguration(*desired.Mihomo)
-		next.DNSRecords = old.DNSRecords
-		next.VPNRoutes = old.VPNRoutes
-		next.VPNInterface = old.VPNInterface
+		if err := retainVPNProjection(&next, desired, old); err != nil {
+			return fail()
+		}
 		next.EnforcementUntil = projectionLease(next, desired.ValidUntil)
 		if err := e.composePersonal(&next); err != nil {
 			return fail()

@@ -27,6 +27,52 @@ func darwinTestCodeHash(t *testing.T, path string) string {
 	return ""
 }
 
+func TestDarwinCodeRequirement(t *testing.T) {
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	tests := []struct {
+		name, identity, requirement string
+		valid                       bool
+	}{
+		{name: "cdhash", identity: "cdhash:" + hash, requirement: `cdhash H"` + hash + `"`, valid: true},
+		{name: "sha256 cdhash", identity: "cdhash:" + hash + hash[:24], requirement: `cdhash H"` + hash + hash[:24] + `"`, valid: true},
+		{name: "publisher", identity: "team:ABCDEFGHIJ/com.example.Soha-App", requirement: `anchor apple generic and identifier "com.example.Soha-App" and certificate leaf[subject.OU] = "ABCDEFGHIJ"`, valid: true},
+		{name: "empty", identity: ""},
+		{name: "empty cdhash", identity: "cdhash:"},
+		{name: "short cdhash", identity: "cdhash:" + hash[:39]},
+		{name: "long cdhash", identity: "cdhash:" + hash + "0"},
+		{name: "uppercase cdhash", identity: "cdhash:0123456789ABCDEF0123456789abcdef01234567"},
+		{name: "quoted cdhash", identity: `cdhash:0123456789abcdef0123456789abcdef0123"`},
+		{name: "short team", identity: "team:ABCDEFGHI/com.example.Soha"},
+		{name: "long team", identity: "team:ABCDEFGHIJK/com.example.Soha"},
+		{name: "lowercase team", identity: "team:abcdefghij/com.example.Soha"},
+		{name: "missing slash", identity: "team:ABCDEFGHIJcom.example.Soha"},
+		{name: "empty bundle", identity: "team:ABCDEFGHIJ/"},
+		{name: "extra slash", identity: "team:ABCDEFGHIJ/com.example/Soha"},
+		{name: "bundle space", identity: "team:ABCDEFGHIJ/com.example Soha"},
+		{name: "bundle quote", identity: `team:ABCDEFGHIJ/com.example"Soha`},
+		{name: "bundle semicolon", identity: "team:ABCDEFGHIJ/com.example;Soha"},
+		{name: "bundle newline", identity: "team:ABCDEFGHIJ/com.example\nSoha"},
+		{name: "unknown prefix", identity: "sha256:" + hash},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requirement, err := parseDarwinCodeRequirement(tt.identity)
+			if tt.valid {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if requirement != tt.requirement {
+					t.Fatalf("requirement = %q, want %q", requirement, tt.requirement)
+				}
+				return
+			}
+			if err == nil || requirement != "" {
+				t.Fatalf("invalid identity %q produced requirement %q", tt.identity, requirement)
+			}
+		})
+	}
+}
+
 func TestDarwinUIPresenceAuthenticatesSocketPeerCode(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {

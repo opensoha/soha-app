@@ -5,7 +5,6 @@ package endpointservice
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -14,7 +13,6 @@ import (
 	"os/exec"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -70,24 +68,20 @@ func (s *DarwinSystem) Apply(ctx context.Context, plan TunnelPlan) (result error
 			if err != nil {
 				return err
 			}
-			if p.Overlaps(existing.prefix) {
+			if vpnNativeRouteConflict(p, existing.prefix, plan.globalDefaults) {
 				return fmt.Errorf("route %s conflicts with the requested Soha tunnel", existing.prefix)
 			}
 		}
 	}
-	endpoint, err := net.ResolveUDPAddr("udp", plan.Peer.Endpoint)
+	peers, err := resolveTunnelPeers(ctx, plan)
 	if err != nil {
-		return errors.New("could not resolve WireGuard endpoint")
+		return err
 	}
 	private, err := wgtypes.ParseKey(plan.PrivateKey)
 	if err != nil {
 		return err
 	}
 	defer clear(private[:])
-	peer, err := wgtypes.ParseKey(plan.Peer.PublicKey)
-	if err != nil {
-		return err
-	}
 	adapter, err := tun.CreateTUN("utun", plan.MTU)
 	if err != nil {
 		return fmt.Errorf("create macOS VPN interface: %w", err)
@@ -104,12 +98,17 @@ func (s *DarwinSystem) Apply(ctx context.Context, plan TunnelPlan) (result error
 		}
 	}()
 	expected := cloneTunnelPlan(plan)
+	expected.PrivateKey = ""
 	s.expected = &expected
-	s.peerEndpoint = endpoint.AddrPort()
+	if len(peers) == 1 {
+		s.peerEndpoint = netip.MustParseAddrPort(peers[0].Endpoint)
+	}
 	var config bytes.Buffer
-	fmt.Fprintf(&config, "private_key=%x\nreplace_peers=true\npublic_key=%x\nendpoint=%s\npersistent_keepalive_interval=%d\nreplace_allowed_ips=true\n", private[:], peer[:], endpoint, plan.Peer.PersistentKeepaliveSeconds)
-	for _, prefix := range plan.Peer.AllowedIPs {
-		fmt.Fprintf(&config, "allowed_ip=%s\n", prefix)
+	fmt.Fprintf(&config, "private_key=%x\nreplace_peers=true\n", private[:])
+	for _, peer := range peers {
+		if err := writeNativePeer(&config, peer); err != nil {
+			return err
+		}
 	}
 	raw := config.Bytes()
 	defer clear(raw)
@@ -148,6 +147,12 @@ func (s *DarwinSystem) Apply(ctx context.Context, plan TunnelPlan) (result error
 	}
 	if err := s.device.Up(); err != nil {
 		return err
+	}
+	for _, peer := range peers {
+		key, _ := wgtypes.ParseKey(peer.PublicKey)
+		if p := s.device.LookupPeer(device.NoisePublicKey(key)); p != nil {
+			p.SendKeepalive()
+		}
 	}
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
@@ -193,15 +198,25 @@ func (s *DarwinSystem) readback(ctx context.Context) (TunnelReadback, error) {
 		}
 		return TunnelReadback{}, nil
 	}
-	var raw bytes.Buffer
-	if err := s.device.IpcGetOperation(&raw); err != nil {
-		return TunnelReadback{}, errors.New("read macOS WireGuard state failed")
+	if s.expected == nil {
+		return TunnelReadback{}, errors.New("macOS WireGuard grant unavailable")
 	}
-	defer clear(raw.Bytes())
-	state, err := parseDarwinWireGuard(raw.Bytes(), time.Now())
+	state, _, err := readNativePeers(s.device, s.expected.managedPaths)
 	if err != nil {
 		return TunnelReadback{}, err
 	}
+	pin := ""
+	if s.nativeDNSDelegate != nil && !s.expected.managedPaths && len(state.Peers) == 1 {
+		pin = s.peerEndpoint.String()
+	}
+	state, err = matchNativePeers(ctx, state, *s.expected, pin)
+	if err != nil {
+		return TunnelReadback{}, err
+	}
+	if len(state.Peers) == 1 {
+		s.peerEndpoint = netip.MustParseAddrPort(state.Peers[0].Endpoint)
+	}
+	state = declaredNativePeers(state, s.expected)
 	adapter, err := net.InterfaceByName(s.name)
 	if err != nil || adapter.Flags&net.FlagUp == 0 {
 		return TunnelReadback{}, errors.New("macOS VPN interface is not operational")
@@ -211,6 +226,7 @@ func (s *DarwinSystem) readback(ctx context.Context) (TunnelReadback, error) {
 	if err != nil {
 		return TunnelReadback{}, err
 	}
+	_, expectedRoutes := s.expected.effectiveRoutes()
 	table, err := darwinRoutes()
 	if err != nil {
 		return TunnelReadback{}, err
@@ -220,25 +236,17 @@ func (s *DarwinSystem) readback(ctx context.Context) (TunnelReadback, error) {
 		if entry.index == adapter.Index {
 			actual = append(actual, entry.prefix)
 		} else if entry.prefix.Bits() > 0 {
-			for _, raw := range state.Peer.AllowedIPs {
-				if entry.prefix.Overlaps(netip.MustParsePrefix(raw)) {
+			for _, raw := range expectedRoutes {
+				if vpnNativeRouteConflict(netip.MustParsePrefix(raw), entry.prefix, s.expected.globalDefaults) {
 					return TunnelReadback{}, errors.New("another interface now overlaps the Soha tunnel")
 				}
 			}
 		}
 	}
-	if err := verifyRouteSet(actual, state.Peer.AllowedIPs, state.Addresses); err != nil {
+	if err := verifyRouteSet(actual, expectedRoutes, state.Addresses); err != nil {
 		return TunnelReadback{}, err
 	}
-	state.Routes = slices.Clone(state.Peer.AllowedIPs)
-	endpoint, err := netip.ParseAddrPort(state.Peer.Endpoint)
-	if err != nil || s.expected == nil {
-		return TunnelReadback{}, errors.New("macOS WireGuard endpoint changed")
-	}
-	if !s.verifyDarwinPeer(ctx, endpoint) {
-		return TunnelReadback{}, errors.New("macOS WireGuard peer or grant changed")
-	}
-	state.Peer.Endpoint = s.expected.Peer.Endpoint
+	state.Routes = expectedRoutes
 	state.DNSServers = []string{}
 	if len(s.expected.DNSServers) > 0 {
 		servers, readErr := s.dns.currentServers()
@@ -346,67 +354,15 @@ func darwinRoutePrefix(m *route.RouteMessage) (netip.Prefix, bool) {
 			return netip.Prefix{}, false
 		}
 	}
-	if bits > 0 && !address.IsGlobalUnicast() {
+	if bits > 0 && !address.IsGlobalUnicast() && !address.IsUnspecified() {
 		return netip.Prefix{}, false
 	}
 	return netip.PrefixFrom(address, bits).Masked(), true
 }
 
 func parseDarwinWireGuard(raw []byte, now time.Time) (TunnelReadback, error) {
-	invalid := errors.New("macOS WireGuard readback is invalid or its handshake is stale")
-	state := TunnelReadback{}
-	peers := 0
-	var handshake int64
-	for _, line := range bytes.Split(raw, []byte{'\n'}) {
-		key, value, ok := bytes.Cut(line, []byte{'='})
-		if !ok {
-			continue
-		}
-		switch string(key) {
-		case "private_key", "public_key", "preshared_key":
-			var k wgtypes.Key
-			if len(value) != 64 {
-				return TunnelReadback{}, invalid
-			}
-			if _, err := hex.Decode(k[:], value); err != nil {
-				return TunnelReadback{}, invalid
-			}
-			switch string(key) {
-			case "private_key":
-				state.PublicKey = k.PublicKey().String()
-			case "public_key":
-				peers++
-				state.Peer.PublicKey = k.String()
-			case "preshared_key":
-				if k != (wgtypes.Key{}) {
-					return TunnelReadback{}, invalid
-				}
-			}
-			clear(k[:])
-		case "endpoint":
-			state.Peer.Endpoint = string(value)
-		case "allowed_ip":
-			state.Peer.AllowedIPs = append(state.Peer.AllowedIPs, string(value))
-		case "persistent_keepalive_interval":
-			n, err := strconv.Atoi(string(value))
-			if err != nil || n < 0 || n > 300 {
-				return TunnelReadback{}, invalid
-			}
-			state.Peer.PersistentKeepaliveSeconds = n
-		case "last_handshake_time_sec":
-			var err error
-			handshake, err = strconv.ParseInt(string(value), 10, 64)
-			if err != nil {
-				return TunnelReadback{}, invalid
-			}
-		}
-	}
-	allowed, err := canonicalPrefixes(state.Peer.AllowedIPs, false)
-	if err != nil || len(allowed) == 0 || peers != 1 || state.PublicKey == "" || strings.TrimSpace(state.Peer.Endpoint) == "" || !validVPNHandshake(time.Unix(handshake, 0), now) {
-		return TunnelReadback{}, invalid
-	}
-	state.Peer.AllowedIPs = allowed
-	return state, nil
+	state, _, err := inspectNativeWireGuard(raw, now, false)
+	return state, err
 }
 
 // The original grant is immutable; actual delegated DNS is returned to every caller.
@@ -420,7 +376,7 @@ type darwinWGDNSEpoch struct {
 func darwinWGReadbackMatches(actual, grant TunnelReadback, epoch *darwinWGDNSEpoch) bool {
 	expected := grant
 	if epoch != nil {
-		if !reflect.DeepEqual(grant, epoch.grant) || epoch.change.After.DNS == nil {
+		if !reflect.DeepEqual(grant.staticReadback(), epoch.grant.staticReadback()) || epoch.change.After.DNS == nil {
 			return false
 		}
 		if !epoch.restored {
@@ -430,7 +386,7 @@ func darwinWGReadbackMatches(actual, grant TunnelReadback, epoch *darwinWGDNSEpo
 			}
 		}
 	}
-	return reflect.DeepEqual(actual, expected)
+	return reflect.DeepEqual(normalizeTunnelReadback(actual), normalizeTunnelReadback(expected))
 }
 
 // Test hooks replace only the native handle operations, never the grant checks.
@@ -445,7 +401,7 @@ func (s *DarwinSystem) verifyDarwinPeer(ctx context.Context, endpoint netip.Addr
 		return false
 	}
 	if s.nativeDNSDelegate != nil {
-		return reflect.DeepEqual(s.nativeDNSDelegate.grant, s.expected.Readback()) && s.peerEndpoint.IsValid() && endpoint == s.peerEndpoint
+		return reflect.DeepEqual(s.nativeDNSDelegate.grant.staticReadback(), s.expected.Readback().staticReadback()) && s.peerEndpoint.IsValid() && endpoint == s.peerEndpoint
 	}
 	verified := false
 	if s.nativeDNSVerifyEndpoint != nil {
@@ -483,4 +439,63 @@ func (s *DarwinSystem) wgNativePeerReadback(ctx context.Context) (TunnelReadback
 		return s.nativeDNSReadback(ctx)
 	}
 	return s.readback(ctx)
+}
+
+func (s *DarwinSystem) SetPathPeer(ctx context.Context, key string, peer *TunnelPeer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.device == nil || s.expected == nil || !s.expected.managedPaths {
+		return errors.New("macOS WireGuard path device unavailable")
+	}
+	var endpoint netip.AddrPort
+	if peer != nil {
+		var err error
+		endpoint, err = resolveTunnelEndpoint(ctx, *s.expected, peer.Endpoint)
+		if err != nil {
+			return err
+		}
+	}
+	return replaceNativePathPeer(s.device, s.expected, key, peer, endpoint)
+}
+
+func (s *DarwinSystem) PathHandshake(ctx context.Context, key, endpoint string) (time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.device == nil {
+		return time.Time{}, errors.New("WireGuard path device unavailable")
+	}
+	return nativePathHandshake(ctx, s.device, key, endpoint)
+}
+
+func (s *DarwinSystem) SetDynamicVPNRoutes(ctx context.Context, routes []dynamicVPNRoute) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.device == nil || s.expected == nil {
+		return errors.New("macOS dynamic VPN device unavailable")
+	}
+	return setNativeDynamicRoutes(ctx, s.device, s.expected, routes, func(ctx context.Context, prefix netip.Prefix, add bool) error {
+		table, err := darwinRoutes()
+		if err != nil {
+			return err
+		}
+		if add && slices.ContainsFunc(table, func(route darwinRoute) bool { return route.prefix == prefix }) {
+			return errors.New("dynamic VPN host route conflicts with an existing route")
+		}
+		action := "delete"
+		if add {
+			action = "add"
+		}
+		args := []string{"-n", action}
+		if prefix.Addr().Is6() {
+			args = append(args, "-inet6")
+		}
+		args = append(args, "-net", prefix.String(), "-interface", s.name)
+		return nativeCommand(ctx, "/sbin/route", args...)
+	})
+}
+
+func (s *DarwinSystem) PathListenPort() (uint16, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return nativePathListenPort(s.device)
 }

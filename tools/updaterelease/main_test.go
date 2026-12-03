@@ -183,16 +183,16 @@ func writeTestAppZIP(t *testing.T, destination string) {
 		t.Fatal(err)
 	}
 	archive := zip.NewWriter(file)
-	for name, payload := range map[string]string{
-		"soha-app.app/Contents/Info.plist":          "plist",
-		"soha-app.app/Contents/MacOS/soha-app":      "binary",
-		"soha-app.app/Contents/Resources/icon.icns": "icon",
+	for _, item := range []struct{ name, payload string }{
+		{"soha-app.app/Contents/Info.plist", "plist"},
+		{"soha-app.app/Contents/MacOS/soha-app", "binary"},
+		{"soha-app.app/Contents/Resources/icon.icns", "icon"},
 	} {
-		entry, createErr := archive.Create(name)
+		entry, createErr := archive.Create(item.name)
 		if createErr != nil {
 			t.Fatal(createErr)
 		}
-		if _, writeErr := entry.Write([]byte(payload)); writeErr != nil {
+		if _, writeErr := entry.Write([]byte(item.payload)); writeErr != nil {
 			t.Fatal(writeErr)
 		}
 	}
@@ -204,34 +204,34 @@ func writeTestAppZIP(t *testing.T, destination string) {
 	}
 }
 
-func TestWindowsSignatureDownloadIncludesEveryExecutable(t *testing.T) {
+func TestWindowsSignatureDownloadIncludesEveryWindowsAsset(t *testing.T) {
 	payload, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "release.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	payload = bytes.ReplaceAll(payload, []byte("\r\n"), []byte("\n"))
 	_, job, ok := strings.Cut(string(payload), "  verify-windows-signatures:")
 	if !ok {
 		t.Fatal("missing Windows signature verification job")
 	}
 	job, _, _ = strings.Cut(job, "  verify-macos-signatures:")
-	patterns := regexp.MustCompile(`--pattern "([^"]+)"`).FindAllStringSubmatch(job, -1)
-	for name, want := range map[string]bool{
-		"soha-app-v0.2.0-windows-amd64.exe":           true,
-		"soha-app-v0.2.0-windows-amd64-installer.exe": true,
-		"soha-app-service-v0.2.0-windows-amd64.exe":   true,
-		"soha-app-service-v0.1.9-windows-amd64.exe":   false,
-		"soha-app-v0.2.0-linux-amd64.deb":             false,
+	templates := regexp.MustCompile(`(?m)^\s+"(soha-app[^"]+-windows-\$arch[^"]*\.(?:exe|msi))"$`).FindAllStringSubmatch(job, -1)
+	if len(templates) != 4 || !strings.Contains(job, "@('amd64', 'arm64')") ||
+		!strings.Contains(job, "foreach ($name in $names) { '--pattern'; $name }") {
+		t.Fatalf("signature verification does not explicitly request four assets per architecture")
+	}
+	for _, wantTemplate := range []string{
+		"soha-app-v${env:VERSION}-windows-$arch.exe",
+		"soha-app-service-v${env:VERSION}-windows-$arch.exe",
+		"soha-app-v${env:VERSION}-windows-$arch-installer.exe",
+		"soha-app-v${env:VERSION}-windows-$arch-installer.msi",
 	} {
-		matched := false
-		for _, pattern := range patterns {
-			hit, err := filepath.Match(strings.ReplaceAll(pattern[1], "$env:VERSION", "0.2.0"), name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			matched = matched || hit
+		found := false
+		for _, match := range templates {
+			found = found || match[1] == wantTemplate
 		}
-		if matched != want {
-			t.Errorf("signature download matches %s = %v, want %v", name, matched, want)
+		if !found {
+			t.Errorf("signature verification is missing %s", wantTemplate)
 		}
 	}
 }

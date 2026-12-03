@@ -12,13 +12,9 @@ import (
 )
 
 func (system *WindowsSystem) nativeExpected() *TunnelPlan {
-	system.nativeExpectedMu.Lock()
-	defer system.nativeExpectedMu.Unlock()
-	if system.expected == nil {
-		return nil
-	}
-	copy := cloneTunnelPlan(*system.expected)
-	return &copy
+	system.mu.Lock()
+	defer system.mu.Unlock()
+	return system.expected
 }
 func winNativeWGSession(s nativeSession, restore bool, ctx context.Context) error {
 	if _, ok := s.(*winNativeSession); !ok {
@@ -29,12 +25,10 @@ func winNativeWGSession(s nativeSession, restore bool, ctx context.Context) erro
 func (system *WindowsSystem) nativeWGOps(ctx context.Context, session nativeSession, restore bool) winNativeWGOps {
 	return winNativeWGOps{
 		read: func(ctx context.Context, pin string) (TunnelReadback, nativeInterface, error) {
-			raw, err := system.readbackWindows(ctx, false, pin)
-			if err != nil {
-				return raw, nativeInterface{}, err
-			}
-			iface, err := winNativeWGInterface()
-			return raw, iface, err
+			system.mu.Lock()
+			defer system.mu.Unlock()
+			actual, iface, err := system.readbackWindows(ctx, pin, true)
+			return actual.staticReadback(), iface, err
 		},
 		exists: winNativeWGExists, dns: winNativeDNSValue, write: func(scope nativeScope, v nativeValue) error {
 			if err := winNativeCheckInterface(scope.Interface); err != nil {
@@ -58,7 +52,7 @@ func (system *WindowsSystem) PrepareNativeDNS(ctx context.Context, s nativeSessi
 	if expected == nil {
 		return nil, errors.New("no trusted WG grant")
 	}
-	return system.nativeDNS.prepare(ctx, s, expected.Readback(), servers, system.nativeWGOps(ctx, s, false))
+	return system.nativeDNS.prepare(ctx, s, expected.Readback().staticReadback(), servers, system.nativeWGOps(ctx, s, false))
 }
 func (system *WindowsSystem) ReadNativeDNS(ctx context.Context, s nativeSession, c nativeChange) (nativeValue, error) {
 	if err := winNativeWGSession(s, true, ctx); err != nil {
@@ -73,25 +67,9 @@ func (system *WindowsSystem) CompareNativeDNS(ctx context.Context, s nativeSessi
 	expected := system.nativeExpected()
 	var readback TunnelReadback
 	if expected != nil {
-		readback = expected.Readback()
+		readback = expected.Readback().staticReadback()
 	}
 	return system.nativeDNS.compare(ctx, s, c, restore, readback, system.nativeWGOps(ctx, s, restore))
-}
-func winNativeWGInterface() (nativeInterface, error) {
-	adapter, err := net.InterfaceByName(endpointInterfaceName)
-	if err != nil {
-		return nativeInterface{}, err
-	}
-	interfaces, _, err := winNativeAdapters()
-	if err != nil {
-		return nativeInterface{}, err
-	}
-	for _, i := range interfaces {
-		if i.Index == uint32(adapter.Index) && i.Name == endpointInterfaceName {
-			return i, nil
-		}
-	}
-	return nativeInterface{}, errors.New("WG stable interface identity unavailable")
 }
 func winNativeWGExists(expected nativeInterface) (bool, error) {
 	if _, err := windows.GUIDFromString(expected.ID); err != nil {
@@ -125,8 +103,7 @@ func (system *WindowsSystem) ReleaseNativeDNS(ctx context.Context, s nativeSessi
 	expected := system.nativeExpected()
 	return system.nativeDNS.release(ctx, s, changes, system.nativeWGOps(ctx, s, true), func(ctx context.Context, p winNativeWGProof) error {
 		if expected != nil {
-			canonical := expected.Readback()
-			canonical.Peer.Endpoint = p.Endpoint
+			canonical := expected.Readback().staticReadback().withSinglePeerEndpoint(p.Endpoint)
 			if expected.Peer.Endpoint != p.DeclaredEndpoint || readbackHash(canonical) != p.Grant {
 				return errors.New("original WG hostname grant changed")
 			}

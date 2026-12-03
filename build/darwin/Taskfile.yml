@@ -192,6 +192,8 @@ tasks:
       - cp build/darwin/Info.plist "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents"
       - mkdir -p "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Library/Helpers"
       - cp "{{.BIN_DIR}}/soha-app-service" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Library/Helpers/soha-app-service"
+      - mkdir -p "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Library/LaunchDaemons"
+      - cp build/darwin/com.opensoha.network-service.managed.plist "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Library/LaunchDaemons"
       - cp build/darwin/install-network-service.sh build/darwin/com.opensoha.network-service.plist "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources"
       - task: '{{if eq OS "darwin"}}codesign:adhoc{{else}}codesign:skip{{end}}'
 

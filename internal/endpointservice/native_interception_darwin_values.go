@@ -16,10 +16,16 @@ func darwinNativePlan(s nativeSnapshot, p nativeInterceptionPlan, routeFlags uin
 			return nil, fail
 		}
 		required := map[string]nativeProxyValue{"HTTPEnable": {Bool: true}, "HTTPSEnable": {Bool: true}, "HTTPProxy": {Text: p.ProxyEndpoint.Addr().String()}, "HTTPSProxy": {Text: p.ProxyEndpoint.Addr().String()}, "HTTPPort": {Number: uint32(p.ProxyEndpoint.Port())}, "HTTPSPort": {Number: uint32(p.ProxyEndpoint.Port())}, "ProxyAutoConfigEnable": {}, "ProxyAutoDiscoveryEnable": {}}
+		if len(p.ProxyBypass) > 0 {
+			required["ExceptionsList"] = nativeProxyValue{Strings: slices.Clone(p.ProxyBypass)}
+		}
 		seen := map[string]bool{}
 		for _, c := range s.Settings {
 			if c.Kind == "proxy" && c.Scope.ServiceID == s.PrimaryServiceID {
 				v, ok := required[c.Field]
+				if !ok && c.Field == "ExceptionsList" {
+					continue
+				}
 				if !ok || seen[c.Field] {
 					return nil, fail
 				}
@@ -34,8 +40,11 @@ func darwinNativePlan(s nativeSnapshot, p nativeInterceptionPlan, routeFlags uin
 			return nil, fail
 		}
 	}
-	if p.TUN {
-		if p.TUNInterface.ID == "" || p.TUNInterface.Index == 0 || p.TUNInterface.Kind != "tunnel" || len(p.CapturePrefixes) == 0 || len(p.CapturePrefixes) > nativeMaxCapturePrefixes || len(p.ExclusionRoutes) > 256 || len(p.DNSServers) == 0 || len(p.DNSServers) > 2 {
+	if p.TUN && (p.TUNInterface.ID == "" || p.TUNInterface.Index == 0 || p.TUNInterface.Kind != "tunnel" || len(p.CapturePrefixes) == 0 || len(p.CapturePrefixes) > nativeMaxCapturePrefixes || len(p.ExclusionRoutes) > 256) {
+		return nil, fail
+	}
+	if p.TUN || p.LocalDNS {
+		if len(p.DNSServers) == 0 || len(p.DNSServers) > 2 {
 			return nil, fail
 		}
 		for _, a := range p.DNSServers {
@@ -56,6 +65,8 @@ func darwinNativePlan(s nativeSnapshot, p nativeInterceptionPlan, routeFlags uin
 		if count != 1 {
 			return nil, fail
 		}
+	}
+	if p.TUN {
 		routes := slices.Clone(p.ExclusionRoutes)
 		for _, prefix := range p.CapturePrefixes {
 			if !prefix.IsValid() || prefix != prefix.Masked() {
@@ -99,7 +110,7 @@ func darwinNativeChooseExit(dest netip.Addr, s nativeSnapshot, wg TunnelReadback
 		}
 		addresses = append(addresses, v)
 	}
-	wgDest := wg.PublicKey != "" && wg.Peer.PublicKey != "" && slices.ContainsFunc(authorized, func(v netip.Prefix) bool { return v.Contains(dest) })
+	wgDest := wg.PublicKey != "" && len(tunnelPeers(wg.Peer, wg.Peers)) != 0 && slices.ContainsFunc(authorized, func(v netip.Prefix) bool { return v.Contains(dest) })
 	candidates := make([]nativeRoute, 0)
 	for _, r := range s.Routes {
 		if !r.Destination.Contains(dest) || r.Flags&up == 0 || r.Flags&bad != 0 {

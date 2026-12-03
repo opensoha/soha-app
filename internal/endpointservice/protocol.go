@@ -4,6 +4,7 @@ import (
 	api "github.com/opensoha/soha/contracts/gen/go/sohaapi"
 
 	"encoding/json"
+	"net/netip"
 	"time"
 )
 
@@ -81,6 +82,7 @@ type ResourceLease struct {
 }
 
 type ConfigurationDesired struct {
+	underlayHosts        []string
 	Admission            *AdmissionConfiguration `json:"admission,omitempty"`
 	ConfigurationVersion int                     `json:"configurationVersion"`
 	PolicyVersion        int                     `json:"policyVersion"`
@@ -91,6 +93,7 @@ type ConfigurationDesired struct {
 	ResourceLeases       []ResourceLease         `json:"resourceLeases"`
 	RuntimeIntervals     *RuntimeIntervals       `json:"runtimeIntervals,omitempty"`
 	WireGuard            *WireGuardConfiguration `json:"wireguard,omitempty"`
+	VPNConnectivity      *WireGuardPathPlan      `json:"vpnConnectivity,omitempty"`
 	Mihomo               *MihomoConfiguration    `json:"mihomo,omitempty"`
 }
 
@@ -137,8 +140,19 @@ type MihomoConfiguration struct {
 	SubscriptionURL string            `json:"-"`
 	ManualNode      *MihomoManualNode `json:"-"`
 	// Filled only after native tunnel readback, never accepted from the wire.
-	VPNInterface string   `json:"-"`
-	VPNRoutes    []string `json:"-"`
+	VPNInterface         string         `json:"-"`
+	VPNRoutes            []string       `json:"-"`
+	VPNInterception      string         `json:"-"`
+	VPNCoexistence       string         `json:"-"`
+	VPNKernelRoutes      []string       `json:"-"`
+	VPNDefaultRoutes     []string       `json:"-"`
+	VPNControlHosts      []string       `json:"-"`
+	CorporateDNS         []SplitDNSRule `json:"-"`
+	dynamicVPNRoutes     []string
+	dynamicVPNBypasses   []string
+	splitDNSState        *splitDNSCoordinator
+	splitDNSLookup       *nativeDNSProxy
+	CorporateDNSUpstream netip.AddrPort `json:"-"`
 }
 
 type MihomoProtection struct {
@@ -190,28 +204,142 @@ type WireGuardFirewallRule struct {
 	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
 }
 
+const WireGuardPathVersion = "wireguard-peer-path/v1alpha1"
+
+type WireGuardPathScope struct {
+	DeploymentID  string    `json:"deploymentId"`
+	SessionID     string    `json:"sessionId"`
+	PairID        string    `json:"pairId"`
+	PeerRuntimeID string    `json:"peerRuntimeId"`
+	LeaseID       string    `json:"leaseId"`
+	PolicyEpoch   int64     `json:"policyEpoch"`
+	ValidUntil    time.Time `json:"validUntil"`
+}
+
+type WireGuardPathRelay struct {
+	RelayID    string   `json:"relayId"`
+	Transports []string `json:"transports"`
+	TicketRef  string   `json:"ticketRef"`
+}
+
+type WireGuardPathGrant struct {
+	Scope      WireGuardPathScope  `json:"scope"`
+	Candidates []string            `json:"candidates,omitempty"`
+	Relay      *WireGuardPathRelay `json:"relay,omitempty"`
+}
+
+type WireGuardRelayEndpoint struct {
+	RelayID          string `json:"relayId"`
+	TLSTCPAddr       string `json:"tlsTcpAddr,omitempty"`
+	UDPAddr          string `json:"udpAddr,omitempty"`
+	ServerName       string `json:"serverName,omitempty"`
+	CACertificatePEM string `json:"caCertificatePem,omitempty"`
+}
+
+type WireGuardPathPlan struct {
+	Version        string                            `json:"version"`
+	Peers          []WireGuardPathGrant              `json:"peers"`
+	RelayTickets   map[string]string                 `json:"relayTickets,omitempty"`
+	RelayEndpoints map[string]WireGuardRelayEndpoint `json:"relayEndpoints,omitempty"`
+}
+
+type WireGuardPathObservation struct {
+	Mode       string             `json:"mode"`
+	Scope      WireGuardPathScope `json:"scope"`
+	ObservedAt time.Time          `json:"observedAt"`
+	RelayID    string             `json:"relayId,omitempty"`
+}
+
+type WireGuardPathReadback struct {
+	Version      string                     `json:"version"`
+	Observations []WireGuardPathObservation `json:"-"`
+}
+
+// The control-plane receipt carries only the path sample fields in the runtime schema.
+type wireGuardPathSample struct {
+	PairID      string    `json:"pairId"`
+	PolicyEpoch int64     `json:"policyEpoch"`
+	Mode        string    `json:"mode"`
+	ObservedAt  time.Time `json:"observedAt"`
+	RelayID     string    `json:"relayId,omitempty"`
+}
+
+func (r WireGuardPathReadback) MarshalJSON() ([]byte, error) {
+	samples := make([]wireGuardPathSample, 0, len(r.Observations))
+	for _, observation := range r.Observations {
+		samples = append(samples, wireGuardPathSample{
+			PairID: observation.Scope.PairID, PolicyEpoch: observation.Scope.PolicyEpoch,
+			Mode: observation.Mode, ObservedAt: observation.ObservedAt, RelayID: observation.RelayID,
+		})
+	}
+	return json.Marshal(struct {
+		Version string                `json:"version"`
+		Peers   []wireGuardPathSample `json:"peers"`
+	}{r.Version, samples})
+}
+
+func (r *WireGuardPathReadback) UnmarshalJSON(raw []byte) error {
+	var receipt struct {
+		Version string                `json:"version"`
+		Peers   []wireGuardPathSample `json:"peers"`
+	}
+	if err := decodeStrict(raw, &receipt); err != nil {
+		return err
+	}
+	r.Version = receipt.Version
+	r.Observations = make([]WireGuardPathObservation, 0, len(receipt.Peers))
+	for _, sample := range receipt.Peers {
+		r.Observations = append(r.Observations, WireGuardPathObservation{
+			Scope: WireGuardPathScope{PairID: sample.PairID, PolicyEpoch: sample.PolicyEpoch},
+			Mode:  sample.Mode, ObservedAt: sample.ObservedAt, RelayID: sample.RelayID,
+		})
+	}
+	return nil
+}
+
+type SplitDNSRule struct {
+	Kind        string   `json:"kind"`
+	Domain      string   `json:"domain"`
+	Nameservers []string `json:"nameservers"`
+	SiteID      string   `json:"siteId,omitempty"`
+}
+
+type VPNSubnetMapping struct {
+	SiteID            string `json:"siteId"`
+	RealCIDR          string `json:"realCidr"`
+	VirtualCIDR       string `json:"virtualCidr"`
+	PrimaryForRawCIDR bool   `json:"primaryForRawCidr,omitempty"`
+}
+
 type WireGuardConfiguration struct {
-	DNSRecords      []DNSRecord             `json:"dnsRecords,omitempty"`
-	Role            string                  `json:"role"`
-	InterfaceName   string                  `json:"interfaceName"`
-	PublicKey       string                  `json:"publicKey"`
-	Addresses       []string                `json:"addresses"`
-	ListenPort      int                     `json:"listenPort,omitempty"`
-	MTU             int                     `json:"mtu"`
-	RoutingMode     string                  `json:"routingMode"`
-	FirewallDefault string                  `json:"firewallDefault"`
-	Peers           []WireGuardPeer         `json:"peers"`
-	Routes          []string                `json:"routes"`
-	DNSServers      []string                `json:"dnsServers,omitempty"`
-	FirewallRules   []WireGuardFirewallRule `json:"firewallRules"`
+	RoutingFlavor          string                  `json:"routingFlavor,omitempty"`
+	CoexistencePolicy      string                  `json:"coexistencePolicy,omitempty"`
+	InterceptionPreference string                  `json:"interceptionPreference,omitempty"`
+	WildcardDomains        []string                `json:"wildcardDomains,omitempty"`
+	SplitDNSRules          []SplitDNSRule          `json:"splitDnsRules,omitempty"`
+	SubnetMappings         []VPNSubnetMapping      `json:"subnetMappings,omitempty"`
+	DNSRecords             []DNSRecord             `json:"dnsRecords,omitempty"`
+	Role                   string                  `json:"role"`
+	InterfaceName          string                  `json:"interfaceName"`
+	PublicKey              string                  `json:"publicKey"`
+	Addresses              []string                `json:"addresses"`
+	ListenPort             int                     `json:"listenPort,omitempty"`
+	MTU                    int                     `json:"mtu"`
+	RoutingMode            string                  `json:"routingMode"`
+	FirewallDefault        string                  `json:"firewallDefault"`
+	Peers                  []WireGuardPeer         `json:"peers"`
+	Routes                 []string                `json:"routes"`
+	DNSServers             []string                `json:"dnsServers,omitempty"`
+	FirewallRules          []WireGuardFirewallRule `json:"firewallRules"`
 }
 
 type ConfigurationApplied struct {
-	ConfigurationVersion int    `json:"configurationVersion"`
-	PolicyVersion        int    `json:"policyVersion"`
-	Status               string `json:"status"`
-	ReadbackHash         string `json:"readbackHash"`
-	ReasonCode           string `json:"reasonCode,omitempty"`
+	VPNConnectivity      *WireGuardPathReadback `json:"vpnConnectivity,omitempty"`
+	ConfigurationVersion int                    `json:"configurationVersion"`
+	PolicyVersion        int                    `json:"policyVersion"`
+	Status               string                 `json:"status"`
+	ReadbackHash         string                 `json:"readbackHash"`
+	ReasonCode           string                 `json:"reasonCode,omitempty"`
 }
 
 type LeaseRenewRequest struct {

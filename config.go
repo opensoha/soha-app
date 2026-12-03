@@ -188,6 +188,22 @@ func (s *configStore) Save(serverURL string, credentialsBlocked bool) error {
 	return syncDirectory(dir)
 }
 
+// Delete removes the user-level server override without touching installer
+// presets, machine allocation state, or credentials belonging to the old
+// server.
+func (s *configStore) Delete() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := os.Remove(s.path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("remove app config: %w", err)
+	}
+	return syncDirectory(filepath.Dir(s.path))
+}
+
 func ensureJSONEOF(decoder *json.Decoder) error {
 	var extra any
 	err := decoder.Decode(&extra)

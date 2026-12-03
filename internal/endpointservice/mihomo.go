@@ -52,6 +52,9 @@ type MihomoAppRuntime interface {
 
 type CoordinatedExecutor struct {
 	native              *nativeInterception
+	splitDNS            *nativeDNSProxy
+	splitDNSState       *splitDNSCoordinator
+	dnsListeners        *nativeDNSListeners
 	narrowTemplate      *MihomoConfiguration
 	proxyNarrowed       bool
 	proxyReceiptPending bool
@@ -95,6 +98,9 @@ func (executor *CoordinatedExecutor) Apply(ctx context.Context, desired Configur
 		return ApplyOutcome{Status: "rejected", ReadbackHash: executor.currentMihomoReadbackHash(), ReasonCode: "mihomo_disable_failed"}
 	}
 	executor.appDesired, executor.appStatus = nil, MihomoAppStatus{}
+	if executor.native != nil {
+		desired.underlayHosts = executor.native.controls
+	}
 	wireGuard := executor.wireGuard.Apply(ctx, desired, now)
 	if wireGuard.Status != "applied" {
 		return ApplyOutcome{Status: "rejected", ReadbackHash: combinedReadbackHash(wireGuard.ReadbackHash, mihomoReadbackHash(MihomoReadback{})), ReasonCode: fallback(wireGuard.ReasonCode, "wireguard_apply_failed")}
@@ -116,8 +122,30 @@ func (executor *CoordinatedExecutor) Apply(ctx context.Context, desired Configur
 		if desired.WireGuard != nil {
 			configuration.DNSRecords = desired.WireGuard.DNSRecords
 			configuration.VPNRoutes = slices.Clone(desired.WireGuard.Routes)
+			if hasVPNRoutingOptions(desired.WireGuard) || desired.VPNConnectivity != nil {
+				if w, ok := executor.wireGuard.(*Executor); ok {
+					w.mu.Lock()
+					if w.previous != nil {
+						configuration.VPNRoutes = slices.Clone(w.previous.Routes)
+						if len(w.previous.globalDefaults) > 0 {
+							configuration.VPNKernelRoutes = slices.Clone(w.previous.Routes)
+							configuration.VPNDefaultRoutes = slices.Clone(w.previous.globalDefaults)
+							configuration.VPNRoutes = slices.DeleteFunc(configuration.VPNRoutes, func(raw string) bool {
+								return slices.Contains(configuration.VPNDefaultRoutes, raw)
+							})
+						}
+					}
+					w.mu.Unlock()
+				}
+				if err := vpnMihomoConfiguration(&configuration, desired, configuration.VPNRoutes); err != nil {
+					return executor.recoverMihomo(ctx, "unsafe_vpn_routing")
+				}
+			}
 			if err := executor.bindMihomoVPN(ctx, &configuration); err != nil {
-				return ApplyOutcome{Status: "rejected", ReadbackHash: combinedReadbackHash(wireGuard.ReadbackHash, mihomoReadbackHash(MihomoReadback{})), ReasonCode: "mihomo_vpn_binding_unavailable"}
+				return executor.recoverMihomo(ctx, "mihomo_vpn_binding_unavailable")
+			}
+			if err := executor.startSplitDNS(ctx, desired, &configuration); err != nil {
+				return executor.recoverMihomo(ctx, "vpn_split_dns_unavailable")
 			}
 		}
 		desired.Mihomo = &configuration
@@ -127,7 +155,7 @@ func (executor *CoordinatedExecutor) Apply(ctx context.Context, desired Configur
 		return executor.recoverMihomo(ctx, "mihomo_policy_version_mismatch")
 	}
 	mihomo := executor.applyMihomo(ctx, desired)
-	return ApplyOutcome{Status: mihomo.Status, ReadbackHash: combinedReadbackHash(wireGuard.ReadbackHash, mihomo.ReadbackHash), ReasonCode: mihomo.ReasonCode}
+	return ApplyOutcome{Status: mihomo.Status, ReadbackHash: combinedReadbackHash(wireGuard.ReadbackHash, mihomo.ReadbackHash), ReasonCode: mihomo.ReasonCode, VPNConnectivity: wireGuard.VPNConnectivity}
 }
 
 func (executor *CoordinatedExecutor) Verify(ctx context.Context, desired ConfigurationDesired, now time.Time) ApplyOutcome {
@@ -173,7 +201,7 @@ func (executor *CoordinatedExecutor) Verify(ctx context.Context, desired Configu
 	if configuration != nil && configuration.NativePlan != nil && desired.Mihomo != nil {
 		readback.DNSMode = desired.Mihomo.DNSMode
 	}
-	return ApplyOutcome{Status: "applied", ReadbackHash: combinedReadbackHash(wireGuard.ReadbackHash, mihomoConfigurationReadbackHash(desired.Mihomo, readback))}
+	return ApplyOutcome{Status: "applied", ReadbackHash: combinedReadbackHash(wireGuard.ReadbackHash, mihomoConfigurationReadbackHash(desired.Mihomo, readback)), VPNConnectivity: wireGuard.VPNConnectivity}
 }
 
 func (executor *CoordinatedExecutor) Disable(ctx context.Context) error {
@@ -187,6 +215,13 @@ func (executor *CoordinatedExecutor) Disable(ctx context.Context) error {
 }
 
 func (executor *CoordinatedExecutor) quiesceMihomo(ctx context.Context) error {
+	if executor.splitDNSState != nil && executor.splitDNSState.stop != nil {
+		executor.splitDNSState.stop()
+	}
+	if executor.splitDNS != nil {
+		executor.splitDNS.close()
+		executor.splitDNS = nil
+	}
 	if err := executor.restoreNativeLocked(ctx, false); err != nil {
 		return err
 	}
@@ -196,13 +231,25 @@ func (executor *CoordinatedExecutor) quiesceMihomo(ctx context.Context) error {
 		}
 	}
 	executor.mihomoActive, executor.previousMihomo = false, nil
+	if executor.splitDNSState != nil {
+		if err := executor.splitDNSState.expire(ctx, true); err != nil {
+			return err
+		}
+		executor.splitDNSState = nil
+	}
 	executor.proxyNarrowed = false
 	executor.narrowTemplate = nil
 	return nil
 }
 
 func (executor *CoordinatedExecutor) bindMihomoVPN(ctx context.Context, configuration *MihomoConfiguration) error {
-	if len(configuration.VPNRoutes) == 0 {
+	expected := configuration.VPNRoutes
+	if len(configuration.VPNKernelRoutes) > 0 {
+		expected = configuration.VPNKernelRoutes
+	} else {
+		expected = withoutVPNRoutes(expected, configuration.dynamicVPNRoutes)
+	}
+	if len(expected) == 0 {
 		if configuration.VPNInterface != "" {
 			return errors.New("VPN binding without routes")
 		}
@@ -215,7 +262,7 @@ func (executor *CoordinatedExecutor) bindMihomoVPN(ctx context.Context, configur
 		return errors.New("VPN binding readback is unavailable")
 	}
 	name, routes, err := binder.VPNBinding(ctx)
-	if err != nil || !slices.Equal(routes, configuration.VPNRoutes) {
+	if err != nil || !slices.Equal(routes, expected) {
 		return errors.New("VPN binding does not match authorized routes")
 	}
 	configuration.VPNInterface = name
@@ -501,6 +548,7 @@ func cloneMihomoConfiguration(configuration MihomoConfiguration) MihomoConfigura
 	if configuration.NativePlan != nil {
 		p := *configuration.NativePlan
 		p.DNSBypassHosts = slices.Clone(p.DNSBypassHosts)
+		p.RouteExcludes = slices.Clone(p.RouteExcludes)
 		p.NodeInterfaces = map[string]string{}
 		for k, v := range configuration.NativePlan.NodeInterfaces {
 			p.NodeInterfaces[k] = v
@@ -526,6 +574,12 @@ func cloneMihomoConfiguration(configuration MihomoConfiguration) MihomoConfigura
 	configuration.BypassCIDRs = slices.Clone(configuration.BypassCIDRs)
 	configuration.BypassHosts = slices.Clone(configuration.BypassHosts)
 	configuration.VPNRoutes = slices.Clone(configuration.VPNRoutes)
+	configuration.dynamicVPNRoutes = slices.Clone(configuration.dynamicVPNRoutes)
+	configuration.dynamicVPNBypasses = slices.Clone(configuration.dynamicVPNBypasses)
+	configuration.VPNKernelRoutes = slices.Clone(configuration.VPNKernelRoutes)
+	configuration.VPNDefaultRoutes = slices.Clone(configuration.VPNDefaultRoutes)
+	configuration.VPNControlHosts = slices.Clone(configuration.VPNControlHosts)
+	configuration.CorporateDNS = slices.Clone(configuration.CorporateDNS)
 	if configuration.Protection != nil {
 		protection := *configuration.Protection
 		protection.CIDRs = slices.Clone(protection.CIDRs)
@@ -714,7 +768,20 @@ func (controller *MihomoController) applySource(ctx context.Context, configurati
 			if err != nil || b == nil {
 				return MihomoAppStatus{}, errors.New("native network unavailable")
 			}
-			exit, err := guard.platform.SelectExit(ctx, ip, b.snapshot, b.wg)
+			underlay := b.wg
+			if configuration.VPNCoexistence != "" {
+				underlay = TunnelReadback{}
+				p := netip.PrefixFrom(ip, ip.BitLen())
+				if configuration.splitDNSState != nil {
+					if err := configuration.splitDNSState.protectAddresses([]netip.Prefix{p}); err != nil {
+						return MihomoAppStatus{}, err
+					}
+				}
+				if configuration.NativePlan.TUN && !slices.Contains(configuration.NativePlan.RouteExcludes, p) {
+					return MihomoAppStatus{}, errors.New("proxy node changed outside the native physical bypass")
+				}
+			}
+			exit, err := guard.platform.SelectExit(ctx, ip, b.snapshot, underlay)
 			if err != nil {
 				return MihomoAppStatus{}, err
 			}
@@ -918,6 +985,7 @@ func renderMihomoConfiguration(configuration MihomoConfiguration, subscriptionUR
 		content := strings.Replace(output.String(), "tun:\n  enable: false\n", fmt.Sprintf("tun:\n  enable: true\n  device: %s\n  stack: mixed\n  auto-route: false\n  auto-detect-interface: false\n  dns-hijack: []\n  inet6-address:\n    - %s\n", yamlString(p.Device), yamlString(p.TUNAddress6.String())), 1)
 		output.Reset()
 		output.WriteString(content)
+		writeVPNExcludes(&output, p.RouteExcludes)
 	}
 
 	if len(configuration.DNSRecords) > 0 {
@@ -930,19 +998,41 @@ func renderMihomoConfiguration(configuration MihomoConfiguration, subscriptionUR
 			fmt.Fprintf(&output, "  %s: %s\n", yamlString(record.Hostname), raw)
 		}
 	}
-	if configuration.DNSMode == "fake_ip" {
+	if configuration.DNSMode == "fake_ip" || len(configuration.CorporateDNS) > 0 {
 		if configuration.NativePlan != nil && configuration.NativePlan.TUN {
 			p := configuration.NativePlan
 			fmt.Fprintf(&output, "dns:\n  enable: true\n  listen: 127.0.0.1:53\n  ipv6: true\n  enhanced-mode: fake-ip\n  fake-ip-range: %s\n  nameserver:\n    - %s\n  default-nameserver:\n    - %s\n", yamlString(netip.PrefixFrom(p.FakeIPPool.Addr().Next(), p.FakeIPPool.Bits()).String()), yamlString(p.DNSUpstream.String()), yamlString(p.DNSUpstream.String()))
 			fmt.Fprintf(&output, "  fake-ip-range6: %s\n", yamlString(netip.PrefixFrom(p.FakeIPv6Pool.Addr().Next(), p.FakeIPv6Pool.Bits()).String()))
-			if len(p.DNSBypassHosts) > 0 {
-				output.WriteString("  fake-ip-filter:\n")
-				for _, host := range p.DNSBypassHosts {
-					fmt.Fprintf(&output, "    - %s\n", yamlString(host))
+		} else if configuration.DNSMode == "fake_ip" {
+			fmt.Fprintf(&output, "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: %s\n  nameserver:\n    - system\n", yamlString(configuration.FakeIPRange))
+		} else {
+			output.WriteString("dns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver: [system]\n")
+		}
+		filters := vpnCorporateNames(configuration.CorporateDNS)
+		if p := configuration.NativePlan; p != nil && p.TUN {
+			filters = append(filters, p.DNSBypassHosts...)
+		}
+		if len(filters) > 0 {
+			output.WriteString("  fake-ip-filter:\n")
+			for _, host := range filters {
+				fmt.Fprintf(&output, "    - %s\n", yamlString(host))
+			}
+		}
+		if len(configuration.CorporateDNS) > 0 {
+			if !configuration.CorporateDNSUpstream.IsValid() {
+				return "", errors.New("VPN split DNS upstream is unavailable")
+			}
+			output.WriteString("  nameserver-policy:\n")
+			for _, host := range vpnCorporateNames(configuration.CorporateDNS) {
+				fmt.Fprintf(&output, "    %s: [%s]\n", yamlString(host), yamlString(configuration.CorporateDNSUpstream.String()))
+			}
+			if native := configuration.NativePlan; native != nil && native.DNSUpstream.IsValid() {
+				for _, host := range native.DNSBypassHosts {
+					if !slices.Contains(vpnCorporateNames(configuration.CorporateDNS), host) {
+						fmt.Fprintf(&output, "    %s: [%s]\n", yamlString(host), yamlString(native.DNSUpstream.String()))
+					}
 				}
 			}
-		} else {
-			fmt.Fprintf(&output, "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: %s\n  nameserver:\n    - system\n", yamlString(configuration.FakeIPRange))
 		}
 	} else {
 		output.WriteString("dns:\n  enable: false\n")
@@ -955,7 +1045,11 @@ func renderMihomoConfiguration(configuration MihomoConfiguration, subscriptionUR
 	}
 	fmt.Fprintf(&output, "listeners:\n  - name: soha-backend-proxy\n    type: socks\n    listen: 127.0.0.1\n    port: %d\n    udp: false\n    proxy: %s\n    users:\n      - username: proxy\n        password: %s\n  - name: soha-backend-direct\n    type: socks\n    listen: 127.0.0.1\n    port: %d\n    udp: %t\n    proxy: DIRECT\n    users:\n      - username: direct\n        password: %s\n", configuration.GuardProxyPort, yamlString(configuration.SelectorGroup), yamlString(configuration.GuardProxySecret), configuration.GuardDirectPort, configuration.GuardSOCKSPort > 0, yamlString(configuration.GuardDirectSecret))
 	if configuration.NativePlan != nil {
-		content := strings.Replace(output.String(), "    proxy: DIRECT\n", "    proxy: soha-native-physical\n", 1)
+		direct := "soha-native-physical"
+		if configuration.VPNCoexistence == "vpn_global_priority" && len(configuration.VPNDefaultRoutes) > 0 {
+			direct = mihomoVPNProxyName
+		}
+		content := strings.Replace(output.String(), "    proxy: DIRECT\n", "    proxy: "+direct+"\n", 1)
 		output.Reset()
 		output.WriteString(content)
 	}
@@ -977,7 +1071,7 @@ func renderMihomoConfiguration(configuration MihomoConfiguration, subscriptionUR
 		fmt.Fprintf(&output, "  - name: %s\n    type: %s\n    server: 127.0.0.1\n    port: %d\n    username: %s\n    password: %s\n    udp: %t\n", yamlString(guard.name), kind, port, yamlString(guard.user), yamlString(guard.secret), udp)
 	}
 
-	if len(configuration.VPNRoutes) > 0 {
+	if len(configuration.VPNRoutes) > 0 || len(configuration.VPNKernelRoutes) > 0 {
 		fmt.Fprintf(&output, "  - name: %s\n    type: direct\n    interface-name: %s\n    ip-version: dual\n", yamlString(mihomoVPNProxyName), yamlString(configuration.VPNInterface))
 	}
 	if len(configuration.BootstrapNodes) == 0 {
@@ -1145,12 +1239,15 @@ func validateMihomoConfiguration(configuration *MihomoConfiguration, wireGuard *
 		seen[host] = struct{}{}
 	}
 	if wireGuard != nil {
-		if fakeIP.IsValid() && len(wireGuard.DNSServers) != 0 {
+		if fakeIP.IsValid() && len(wireGuard.DNSServers) != 0 && !hasVPNRoutingOptions(wireGuard) {
 			return errors.New("mihomo fake-IP DNS conflicts with WireGuard DNS")
 		}
 		for _, raw := range wireGuard.Routes {
 			route, err := canonicalMihomoPrefix(raw)
-			if err != nil || fakeIP.IsValid() && fakeIP.Overlaps(route) || !prefixCoveredBy(route, bypasses) {
+			if wireGuard.RoutingFlavor == "global" && (raw == "0.0.0.0/0" || raw == "::/0") {
+				continue
+			}
+			if err != nil || fakeIP.IsValid() && fakeIP.Overlaps(route) || !hasVPNRoutingOptions(wireGuard) && !prefixCoveredBy(route, bypasses) {
 				return errors.New("mihomo bypass does not cover WireGuard route")
 			}
 		}

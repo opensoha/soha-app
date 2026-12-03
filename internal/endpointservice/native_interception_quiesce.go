@@ -97,6 +97,7 @@ type nativeDNSQuiesceState struct {
 }
 type nativeDNSQuiescePlan struct {
 	DNS               bool                       `json:"dns"`
+	LocalDNS          bool                       `json:"localDns,omitempty"`
 	Version           int                        `json:"version"`
 	Kernel            string                     `json:"kernel"`
 	Binding           string                     `json:"binding"`
@@ -135,6 +136,14 @@ func nativeQuiesceState(c MihomoConfiguration) nativeDNSQuiesceState {
 		s.Fake6 = netip.PrefixFrom(p.FakeIPv6Pool.Addr().Next(), p.FakeIPv6Pool.Bits()).String()
 		s.EnhancedMode = "fake-ip"
 		s.Tun = nativeTunReadback{Enable: true, Device: p.Device, Stack: "Mixed", Inet6Address: []netip.Prefix{p.TUNAddress6}, RecvMsgX: true}
+		for _, prefix := range p.RouteExcludes {
+			s.Tun.RouteExcludeAddress = append(s.Tun.RouteExcludeAddress, prefix)
+			if prefix.Addr().Is4() {
+				s.Tun.Inet4RouteExcludeAddress = append(s.Tun.Inet4RouteExcludeAddress, prefix)
+			} else {
+				s.Tun.Inet6RouteExcludeAddress = append(s.Tun.Inet6RouteExcludeAddress, prefix)
+			}
+		}
 	}
 	if p, err := netip.ParsePrefix(s.Fake4); err == nil {
 		s.Tun.Inet4Address = []netip.Prefix{netip.PrefixFrom(p.Addr(), 30)}
@@ -154,6 +163,20 @@ func validNativeQuiesceState(s nativeDNSQuiesceState, after bool) bool {
 		six, _ := netip.ParsePrefix(s.Fake6)
 		expected.Fake6 = s.Fake6
 		expected.Tun = nativeTunReadback{Enable: true, Device: s.Tun.Device, Stack: "Mixed", Inet4Address: []netip.Prefix{netip.PrefixFrom(p.Addr(), 30)}, Inet6Address: []netip.Prefix{netip.PrefixFrom(six.Addr(), 126)}, RecvMsgX: true}
+		for _, p := range s.Tun.RouteExcludeAddress {
+			if !p.IsValid() || p.Bits() == 0 || p.Masked() != p || p.Addr().Is4In6() {
+				return false
+			}
+			expected.Tun.RouteExcludeAddress = append(expected.Tun.RouteExcludeAddress, p)
+			if p.Addr().Is4() {
+				expected.Tun.Inet4RouteExcludeAddress = append(expected.Tun.Inet4RouteExcludeAddress, p)
+			} else {
+				expected.Tun.Inet6RouteExcludeAddress = append(expected.Tun.Inet6RouteExcludeAddress, p)
+			}
+		}
+		if len(expected.Tun.RouteExcludeAddress) > 256 {
+			return false
+		}
 	} else if s.Fake6 != "" {
 		return false
 	} else if len(s.Tun.Inet6Address) == 0 {
@@ -169,7 +192,7 @@ func validNativeQuiescePlan(p *nativeDNSQuiescePlan) bool {
 	proof := p.Process.Proof
 	digest, hashErr := hex.DecodeString(proof.BinarySHA256)
 	epoch, epochErr := hex.DecodeString(proof.ProcessEpoch)
-	if err != nil || normalized != p.Controller || p.Version != 1 || p.Kernel != "v1.19.30" || !validReadbackHash(p.Binding) || !validReadbackHash(p.ControllerBinding) || hashErr != nil || len(digest) != 32 || epochErr != nil || len(epoch) != 16 || proof.PID < 2 || proof.PID > 2147483647 || len(p.Process.Incarnation) == 0 || len(p.Process.Incarnation) > 1024 || strings.IndexFunc(p.Process.Incarnation, func(r rune) bool { return r < 32 || r == 127 }) >= 0 || !filepath.IsAbs(proof.LaunchDirectory) || len(proof.LaunchDirectory) > 3000 || filepath.Dir(proof.ExecutablePath) != proof.LaunchDirectory || !slices.Equal(proof.Arguments, []string{proof.ExecutablePath, "-d", proof.LaunchDirectory, "-f", filepath.Join(proof.LaunchDirectory, "config.yaml")}) || !p.Upstream.IsValid() || !p.Upstream.Addr().IsLoopback() || p.Upstream.Port() < 1024 || !validNativeQuiesceState(p.Before, false) || p.DNS && (!validNativeQuiesceState(p.After, true) || len(p.Before.Tun.Inet6Address) != 1) || !p.DNS && !reflect.DeepEqual(p.Before, p.After) {
+	if err != nil || normalized != p.Controller || p.Version != 1 || p.DNS && p.LocalDNS || p.Kernel != "v1.19.30" || !validReadbackHash(p.Binding) || !validReadbackHash(p.ControllerBinding) || hashErr != nil || len(digest) != 32 || epochErr != nil || len(epoch) != 16 || proof.PID < 2 || proof.PID > 2147483647 || len(p.Process.Incarnation) == 0 || len(p.Process.Incarnation) > 1024 || strings.IndexFunc(p.Process.Incarnation, func(r rune) bool { return r < 32 || r == 127 }) >= 0 || !filepath.IsAbs(proof.LaunchDirectory) || len(proof.LaunchDirectory) > 3000 || filepath.Dir(proof.ExecutablePath) != proof.LaunchDirectory || !slices.Equal(proof.Arguments, []string{proof.ExecutablePath, "-d", proof.LaunchDirectory, "-f", filepath.Join(proof.LaunchDirectory, "config.yaml")}) || !p.Upstream.IsValid() || !p.Upstream.Addr().IsLoopback() || p.Upstream.Port() < 1024 || !validNativeQuiesceState(p.Before, false) || p.DNS && (!validNativeQuiesceState(p.After, true) || len(p.Before.Tun.Inet6Address) != 1) || !p.DNS && !reflect.DeepEqual(p.Before, p.After) {
 		return false
 	}
 	raw, err := json.Marshal(p)
@@ -460,7 +483,7 @@ func (e *CoordinatedExecutor) prepareNativeQuiesce(ctx context.Context, c Mihomo
 	if !reflect.DeepEqual(record.Proof, proof) {
 		return errors.New("owned native process proof changed")
 	}
-	plan := &nativeDNSQuiescePlan{Version: 1, Kernel: "v1.19.30", Binding: n.journal.Binding, Controller: controller.origin, ControllerBinding: nativeControllerBinding(controller.origin, controller.secret), Process: record, Upstream: c.NativePlan.DNSUpstream, Before: nativeQuiesceState(*n.base), After: nativeQuiesceState(c), DNS: c.NativePlan.TUN}
+	plan := &nativeDNSQuiescePlan{Version: 1, Kernel: "v1.19.30", Binding: n.journal.Binding, Controller: controller.origin, ControllerBinding: nativeControllerBinding(controller.origin, controller.secret), Process: record, Upstream: c.NativePlan.DNSUpstream, Before: nativeQuiesceState(*n.base), After: nativeQuiesceState(c), DNS: c.NativePlan.TUN, LocalDNS: c.NativePlan.LocalDNS}
 	n.guard.mu.Lock()
 	binding := n.guard.binding
 	n.guard.mu.Unlock()

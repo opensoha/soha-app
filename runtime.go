@@ -44,6 +44,7 @@ type updateStatus struct {
 	DownloadMode     string `json:"downloadMode,omitempty"`
 	LastCheckedAt    string `json:"lastCheckedAt,omitempty"`
 	ReleaseURL       string `json:"releaseURL,omitempty"`
+	InstallerFormat  string `json:"installerFormat,omitempty"`
 	ErrorCode        string `json:"errorCode,omitempty"`
 }
 
@@ -73,6 +74,12 @@ type appRuntime struct {
 	networkAdmissionCall    func(context.Context, string, *endpointservice.AdmissionInput) (endpointservice.AdmissionStatus, error)
 	openAdmissionProfile    func(context.Context, string) error
 	networkLinkStatus       func() NetworkLinkStatus
+	networkDoctorFactory    func() networkDoctorRunner
+	networkDoctorMu         sync.Mutex
+	deviceID                string
+	executableDir           string
+	downloadDir             string
+	logDirectory            string
 	checkMu                 sync.Mutex
 	statusMu                sync.RWMutex
 	status                  updateStatus
@@ -93,6 +100,14 @@ func (runtimeAPI *appRuntime) ServeHTTP(writer http.ResponseWriter, request *htt
 		return
 	}
 	switch {
+	case request.URL.Path == "/app/v1/network/service-authorization":
+		handleNetworkServiceAuthorization(writer, request)
+	case (request.Method == http.MethodGet || request.Method == http.MethodPost) && request.URL.Path == "/app/v1/network/doctor":
+		runtimeAPI.handleNetworkDoctor(writer, request, "check")
+	case request.Method == http.MethodPost && request.URL.Path == "/app/v1/network/doctor/heal":
+		runtimeAPI.handleNetworkDoctor(writer, request, "heal")
+	case request.Method == http.MethodPost && request.URL.Path == "/app/v1/network/doctor/export":
+		runtimeAPI.handleNetworkDoctor(writer, request, "export")
 	case (request.Method == http.MethodGet || request.Method == http.MethodPost) && request.URL.Path == "/app/v1/network/proxy/interception":
 		runtimeAPI.handleInterception(writer, request)
 	case request.Method == http.MethodGet && request.URL.Path == "/app/v1/info":
@@ -226,7 +241,11 @@ func (runtimeAPI *appRuntime) handleNetwork(writer http.ResponseWriter, request 
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(request.Context(), 130*time.Second)
+	timeout := 130 * time.Second
+	if action == "status" {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(request.Context(), timeout)
 	defer cancel()
 	status, err := runtimeAPI.networkCall(ctx, action, input)
 	if err != nil {
@@ -294,12 +313,14 @@ func (runtimeAPI *appRuntime) check(ctx context.Context) (updateStatus, error) {
 		status.AvailableVersion = ""
 		status.DownloadMode = ""
 		status.ReleaseURL = ""
+		status.InstallerFormat = ""
 		status.InstallMode = defaultInstallMode(runtime.GOOS)
 	} else {
 		status.AvailableVersion = release.Version
 		status.InstallMode = releaseMetadataString(release, updateMetadataInstallMode, defaultInstallMode(runtime.GOOS))
 		status.DownloadMode = releaseMetadataString(release, updateMetadataDownloadMode, "full")
 		status.ReleaseURL = releaseMetadataString(release, updateMetadataReleaseURL, "")
+		status.InstallerFormat = releaseMetadataString(release, updateMetadataInstallerFormat, "")
 	}
 	runtimeAPI.status = status
 	runtimeAPI.statusMu.Unlock()
@@ -410,10 +431,11 @@ func configureAppUpdater(ctx context.Context, runtimeAPI *appRuntime, target *up
 		return fmt.Errorf("configure updater: resolve executable: %w", err)
 	}
 	provider, err := newSignedManifestProvider(signedManifestProviderConfig{
-		Mode:           mode,
-		ManifestURL:    manifestURL,
-		PublicKey:      ed25519.PublicKey(publicKey),
-		ExecutablePath: executablePath,
+		Mode:                   mode,
+		ManifestURL:            manifestURL,
+		PublicKey:              ed25519.PublicKey(publicKey),
+		ExecutablePath:         executablePath,
+		WindowsInstallerFormat: installedWindowsUpdateFormat(executablePath),
 	})
 	if err != nil {
 		return fmt.Errorf("configure updater: %w", err)

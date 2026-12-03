@@ -64,6 +64,24 @@ export function getNetworkStatus(): Promise<NetworkServiceStatus> {
   return hostRequest<NetworkServiceStatus>("/app/v1/network/status", {}, false);
 }
 
+export function macNetworkService(action: "status" | "enable" | "disable") {
+  return hostRequest<{ state: "unavailable" | "not_registered" | "requires_approval" | "enabled" | "legacy" }>(
+    "/app/v1/network/service-authorization", jsonRequest({ action }),
+  );
+}
+
+export type EndpointOnboardingStatus = {
+  state: "awaiting_enrollment" | "working" | "pending" | "approved" | "issued" | "enrolled" | "expired" | "revoked" | "removed" | "conflict" | "rejected" | "offline" | "unavailable" | "recovery_required";
+  code?: string;
+};
+
+export function endpointOnboarding(action: "sync" | "remove" | "restart" | "handoff", accessToken: string, signal?: AbortSignal): Promise<EndpointOnboardingStatus> {
+  return hostRequest("/app/v1/network/onboarding", {
+    ...bearerRequest(accessToken, jsonRequest({ action })),
+    signal,
+  });
+}
+
 export function getNetworkLinkStatus(): Promise<NetworkLinkStatus> {
   return hostRequest<NetworkLinkStatus>("/app/v1/network/link", {}, false);
 }
@@ -170,6 +188,27 @@ export function activateServerSwitch(
   return hostRequest<HostState>(
     "/app/v1/connections/activate",
     jsonRequest({ activationToken }),
+  );
+}
+
+export function configureServer(serverUrl: string): Promise<HostState> {
+  return hostRequest<HostState>(
+    "/app/v1/connections/configure",
+    jsonRequest({ serverUrl }),
+  );
+}
+
+export function resetServerConfiguration(): Promise<HostState> {
+  return hostRequest<HostState>(
+    "/app/v1/connections/reset",
+    jsonRequest({}),
+  );
+}
+
+export function retryHostedAllocation(): Promise<HostState> {
+  return hostRequest<HostState>(
+    "/app/v1/hosted-allocation/retry",
+    jsonRequest({}),
   );
 }
 
@@ -336,6 +375,18 @@ export function getLocalProxyInterception(): Promise<import('@/types').LocalProx
 }
 export function setLocalProxyInterception(input: import('@/types').LocalProxyInterceptionIntent): Promise<import('@/types').LocalProxyInterceptionStatus> {
   return hostRequest('/app/v1/network/proxy/interception', jsonRequest(input), false);
+}
+
+export function runNetworkDoctor(): Promise<import('@/types').NetworkDoctorReport> {
+  return hostRequest('/app/v1/network/doctor', {}, false);
+}
+
+export function healNetworkDoctor(): Promise<import('@/types').NetworkDoctorHealReport> {
+  return hostRequest('/app/v1/network/doctor/heal', jsonRequest({}), false);
+}
+
+export function exportNetworkDoctor(saveToDisk = true): Promise<import('@/types').NetworkDoctorExportResult> {
+  return hostRequest('/app/v1/network/doctor/export', jsonRequest({ saveToDisk }), false);
 }
 
 export function previewMeshWorkspace(): Promise<

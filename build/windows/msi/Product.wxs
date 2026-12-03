@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Soha" Manufacturer="OpenSoha" Version="$(var.ProductVersion)"
+           ProductCode="$(var.ProductCode)" UpgradeCode="$(var.UpgradeCode)"
+           Scope="perMachine" Language="1033" Codepage="936" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Soha is already installed. 已安装更新版本的 Soha。" />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="SERVERURL" Secure="yes" Hidden="yes" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Launch Condition="UPGRADINGPRODUCTCODE OR NOT RollbackDisabled"
+            Message="Soha requires Windows Installer rollback. Soha 安装需要启用 Windows Installer 回滚。" />
+    <Property Id="SOHA_WEBVIEW_32">
+      <RegistrySearch Id="WebView32" Root="HKLM" Bitness="always32" Type="raw"
+        Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" />
+    </Property>
+    <Property Id="SOHA_WEBVIEW_64">
+      <RegistrySearch Id="WebView64" Root="HKLM" Bitness="always64" Type="raw"
+        Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" />
+    </Property>
+    <Launch Condition='Installed OR (SOHA_WEBVIEW_32 AND SOHA_WEBVIEW_32 &lt;&gt; "0.0.0.0") OR (SOHA_WEBVIEW_64 AND SOHA_WEBVIEW_64 &lt;&gt; "0.0.0.0")'
+      Message="Microsoft Edge WebView2 Runtime must be installed for all users. 请先为所有用户安装 Microsoft Edge WebView2 Runtime。" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="SohaMSIRoot" Name="OpenSohaMSIPayload">
+        <Directory Id="SohaMSIPayload" Name="$(var.ProductCode)">
+          <Component Id="SohaLauncher">
+            <File Id="SohaHelper" Source="$(var.PayloadDir)\soha-app-installer.exe" KeyPath="yes">
+              <Shortcut Id="SohaStartShortcut" Directory="ProgramMenuFolder" Name="Soha" Advertise="yes"
+                        Arguments="launch" WorkingDirectory="SohaMSIPayload" />
+            </File>
+          </Component>
+          <Component Id="SohaExecutable"><File Source="$(var.PayloadDir)\soha-app.exe" KeyPath="yes" /></Component>
+          <Component Id="SohaService"><File Source="$(var.PayloadDir)\soha-app-service.exe" KeyPath="yes" /></Component>
+          <Component Id="Wintun"><File Source="$(var.PayloadDir)\wintun.dll" KeyPath="yes" /></Component>
+          <Component Id="PinnedComponents"><File Source="$(var.PayloadDir)\network-components.json" KeyPath="yes" /></Component>
+          <Component Id="PayloadManifest"><File Source="$(var.PayloadDir)\payload.json" KeyPath="yes" /></Component>
+          <Directory Id="SohaMihomo" Name="mihomo">
+            <Component Id="MihomoEngine"><File Source="$(var.PayloadDir)\mihomo\mihomo.exe" KeyPath="yes" /></Component>
+          </Directory>
+          <Directory Id="SohaThirdParty" Name="third-party">
+            <Component Id="DependencyNotice"><File Source="$(var.PayloadDir)\third-party\NOTICE.txt" KeyPath="yes" /></Component>
+            <Component Id="WintunLicense"><File Source="$(var.PayloadDir)\third-party\Wintun-LICENSE.txt" KeyPath="yes" /></Component>
+            <Component Id="MihomoLicense"><File Source="$(var.PayloadDir)\third-party\mihomo-LICENSE.txt" KeyPath="yes" /></Component>
+            <Component Id="MihomoSource"><File Source="$(var.PayloadDir)\third-party\mihomo-source.tar.gz" KeyPath="yes" /></Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="SohaApp" Title="Soha" Level="1">
+      <ComponentRef Id="SohaLauncher" />
+      <ComponentRef Id="SohaExecutable" />
+      <ComponentRef Id="SohaService" />
+      <ComponentRef Id="Wintun" />
+      <ComponentRef Id="PinnedComponents" />
+      <ComponentRef Id="PayloadManifest" />
+      <ComponentRef Id="MihomoEngine" />
+      <ComponentRef Id="DependencyNotice" />
+      <ComponentRef Id="WintunLicense" />
+      <ComponentRef Id="MihomoLicense" />
+      <ComponentRef Id="MihomoSource" />
+    </Feature>
+
+    <!-- Privileged actions execute the package's Binary stream, never the staged File target. -->
+    <Binary Id="EmbeddedSohaHelper" SourceFile="$(var.PayloadDir)\soha-app-installer.exe" />
+    <CustomAction Id="SohaRollback" BinaryRef="EmbeddedSohaHelper" ExeCommand='msi-rollback "[ProductCode]"'
+                  Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="SohaApply" BinaryRef="EmbeddedSohaHelper" ExeCommand='msi-apply "[ProductCode]" "[SERVERURL]"'
+                  Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
+    <CustomAction Id="SohaCommit" BinaryRef="EmbeddedSohaHelper" ExeCommand='msi-commit "[ProductCode]"'
+                  Execute="commit" Impersonate="no" Return="check" />
+    <CustomAction Id="SohaRemove" BinaryRef="EmbeddedSohaHelper" ExeCommand='msi-remove "[ProductCode]"'
+                  Execute="commit" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="SohaRollback" After="InstallFiles" Condition="NOT Installed" />
+      <Custom Action="SohaApply" After="SohaRollback" Condition="NOT Installed" />
+      <Custom Action="SohaCommit" After="SohaApply" Condition="NOT Installed" />
+      <Custom Action="SohaRemove" After="RemoveFiles" Condition='Installed AND REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+
+    <UI>
+      <Dialog Id="SohaWelcomeEN" Width="365" Height="155" Title="Soha Setup">
+        <Control Id="Message" Type="Text" X="22" Y="32" Width="321" Height="50"
+                 Text="Install Soha and its network service for all users on this computer." />
+        <Control Id="Install" Type="PushButton" X="204" Y="118" Width="64" Height="20" Default="yes" Text="Install">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="280" Y="118" Width="64" Height="20" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="SohaWelcomeZH" Width="365" Height="155" Title="Soha 安装">
+        <Control Id="Message" Type="Text" X="22" Y="32" Width="321" Height="50"
+                 Text="为此计算机的所有用户安装 Soha 及其网络服务。" />
+        <Control Id="Install" Type="PushButton" X="204" Y="118" Width="64" Height="20" Default="yes" Text="安装">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="280" Y="118" Width="64" Height="20" Cancel="yes" Text="取消">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <InstallUISequence>
+        <Show Dialog="SohaWelcomeEN" Before="ExecuteAction" Condition="NOT Installed AND UserLanguageID &lt;&gt; 2052" />
+        <Show Dialog="SohaWelcomeZH" After="SohaWelcomeEN" Condition="NOT Installed AND UserLanguageID = 2052" />
+      </InstallUISequence>
+    </UI>
+  </Package>
+</Wix>

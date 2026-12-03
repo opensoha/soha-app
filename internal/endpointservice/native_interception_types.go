@@ -154,6 +154,8 @@ type nativeInterceptionPlan struct {
 	SystemProxy     bool
 	TUN             bool
 	ProxyEndpoint   netip.AddrPort
+	ProxyBypass     []string
+	LocalDNS        bool
 	DNSServers      []netip.Addr
 	TUNInterface    nativeInterface
 	CapturePrefixes []netip.Prefix

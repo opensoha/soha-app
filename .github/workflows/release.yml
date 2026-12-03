@@ -143,11 +143,16 @@ jobs:
           fi
 
   windows:
-    name: Windows amd64 release assets
+    name: Windows ${{ matrix.arch }} release assets
     needs: prepare
     runs-on: windows-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
     env:
       GOWORK: 'off'
+      GO_BUILD_ARCH: ${{ matrix.arch }}
+      DOTNET_ROLL_FORWARD: Major
       MODE: ${{ needs.prepare.outputs.mode }}
       VERSION: ${{ needs.prepare.outputs.version }}
       PROD_PUBLIC_KEY: ${{ secrets.SOHA_UPDATE_ED25519_PUBLIC_KEY_BASE64 }}
@@ -171,39 +176,67 @@ jobs:
           choco install nsis --no-progress --yes
           "${env:ProgramFiles(x86)}\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0-beta.16
+          $wixTools = Join-Path $env:RUNNER_TEMP 'soha-wix'
+          dotnet tool install wix --tool-path $wixTools --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install WiX 5.0.2' }
+          $wixTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           npm ci --prefix frontend
       - name: Build, sign, and package
         shell: pwsh
+        env:
+          HOSTED_ALLOCATOR_URL: ${{ vars.SOHA_HOSTED_ALLOCATOR_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
           $publicKey = $env:PROD_PUBLIC_KEY
           if ($env:MODE -eq 'test') { $publicKey = $env:TEST_PUBLIC_KEY }
           $ldflags = "-X main.appBuildVersion=$env:VERSION -X main.appUpdateMode=$env:MODE -X main.appUpdatePublicKey=$publicKey"
-          wails3 task build GOOS=windows ARCH=amd64 "RELEASE_LDFLAGS=$ldflags" "SERVICE_LDFLAGS=-X main.serviceVersion=$env:VERSION"
-
+          $serviceFlags = "-X main.serviceVersion=$env:VERSION"
+          if ($env:MODE -eq 'production' -and $env:HOSTED_ALLOCATOR_URL) {
+            $allocator = [Uri]::new($env:HOSTED_ALLOCATOR_URL, [UriKind]::Absolute)
+            if ($allocator.Scheme -ne 'https' -or !$allocator.Host -or $allocator.UserInfo -or $allocator.Query -or $allocator.Fragment -or $env:HOSTED_ALLOCATOR_URL -match '[\s"]' -or $env:HOSTED_ALLOCATOR_URL.Contains([char]39)) {
+              throw 'SOHA_HOSTED_ALLOCATOR_URL must be a fixed HTTPS URL'
+            }
+            $ldflags += " -X main.hostedAllocatorURL=$($allocator.AbsoluteUri)"
+            $serviceFlags += " -X main.hostedAllocatorURL=$($allocator.AbsoluteUri)"
+          }
           $certificate = $null
           try {
             if ($env:MODE -eq 'production') {
               $pfxPath = Join-Path $env:RUNNER_TEMP 'soha-release.pfx'
               [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_PFX))
               $password = ConvertTo-SecureString $env:WINDOWS_PFX_PASSWORD -AsPlainText -Force
-              $certificate = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password
-              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
-              if ($null -eq $signtool) { throw 'signtool.exe was not found' }
-              & $signtool.FullName sign /sha1 $certificate.Thumbprint /fd SHA256 /tr 'http://timestamp.digicert.com' /td SHA256 'bin/soha-app.exe'
-              & $signtool.FullName sign /sha1 $certificate.Thumbprint /fd SHA256 /tr 'http://timestamp.digicert.com' /td SHA256 'bin/soha-app-service.exe'
+              $signingIdentities = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password | Where-Object HasPrivateKey)
+              if ($signingIdentities.Count -ne 1) { throw 'Expected one Windows code signing identity' }
+              $certificate = $signingIdentities[0]
+              $pin = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($certificate.PublicKey.ExportSubjectPublicKeyInfo())).ToLowerInvariant()
+              $serviceFlags += " -X main.onboardingPublisherSHA256=$pin"
             }
-
-            wails3 generate webview2bootstrapper -dir build/windows/nsis
-            Push-Location build/windows/nsis
-            try {
-              makensis "-DARG_WAILS_AMD64_BINARY=$((Resolve-Path '../../../bin/soha-app.exe').Path)" "-DARG_SOHA_SERVICE_BINARY=$((Resolve-Path '../../../bin/soha-app-service.exe').Path)" project.nsi
-            } finally {
-              Pop-Location
-            }
+            wails3 task build GOOS=windows "ARCH=$env:GO_BUILD_ARCH" "RELEASE_LDFLAGS=$ldflags" "SERVICE_LDFLAGS=$serviceFlags"
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to build Windows App and service' }
 
             if ($env:MODE -eq 'production') {
-              & $signtool.FullName sign /sha1 $certificate.Thumbprint /fd SHA256 /tr 'http://timestamp.digicert.com' /td SHA256 'bin/soha-app-amd64-installer.exe'
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+              if ($null -eq $signtool) { throw 'signtool.exe was not found' }
+              foreach ($binary in @('bin/soha-app.exe', 'bin/soha-app-service.exe')) {
+                & $signtool.FullName sign /sha1 $certificate.Thumbprint /fd SHA256 /tr 'http://timestamp.digicert.com' /td SHA256 $binary
+                if ($LASTEXITCODE -ne 0) { throw "Signing failed for $binary" }
+              }
+            }
+
+            python build/windows/package_nsis.py prepare $env:GO_BUILD_ARCH
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare Windows components' }
+            $expectedSigning = if ($env:MODE -eq 'production') { 'Valid' } else { 'NotSigned' }
+            python build/windows/package_nsis.py package $env:GO_BUILD_ARCH --signing-status $expectedSigning
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to build the NSIS installer' }
+            python build/windows/package_nsis.py package-msi $env:GO_BUILD_ARCH --signing-status $expectedSigning --version $env:VERSION
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to build the MSI installer' }
+
+            if ($env:MODE -eq 'production') {
+              foreach ($format in @('exe', 'msi')) {
+                $installer = "bin/soha-app-${env:GO_BUILD_ARCH}-installer.$format"
+                & $signtool.FullName sign /sha1 $certificate.Thumbprint /fd SHA256 /tr 'http://timestamp.digicert.com' /td SHA256 $installer
+                if ($LASTEXITCODE -ne 0) { throw "Signing failed for $installer" }
+              }
             }
           } finally {
             Remove-Item (Join-Path $env:RUNNER_TEMP 'soha-release.pfx') -Force -ErrorAction SilentlyContinue
@@ -211,10 +244,12 @@ jobs:
           }
 
           New-Item -ItemType Directory -Path release | Out-Null
-          Copy-Item 'bin/soha-app.exe' "release/soha-app-v$env:VERSION-windows-amd64.exe"
-          Copy-Item 'bin/soha-app-service.exe' "release/soha-app-service-v$env:VERSION-windows-amd64.exe"
-          Copy-Item 'bin/soha-app-amd64-installer.exe' "release/soha-app-v$env:VERSION-windows-amd64-installer.exe"
-          foreach ($asset in Get-ChildItem release/*.exe) {
+          Copy-Item 'bin/soha-app.exe' "release/soha-app-v$env:VERSION-windows-${env:GO_BUILD_ARCH}.exe"
+          Copy-Item 'bin/soha-app-service.exe' "release/soha-app-service-v$env:VERSION-windows-${env:GO_BUILD_ARCH}.exe"
+          foreach ($format in @('exe', 'msi')) {
+            Copy-Item "bin/soha-app-${env:GO_BUILD_ARCH}-installer.$format" "release/soha-app-v$env:VERSION-windows-${env:GO_BUILD_ARCH}-installer.$format"
+          }
+          foreach ($asset in Get-ChildItem release -File) {
             if ($asset.Length -le 0) { throw "$($asset.Name) is empty" }
             $status = (Get-AuthenticodeSignature $asset.FullName).Status
             if ($env:MODE -eq 'production' -and $status -ne 'Valid') { throw "$($asset.Name) signature is $status" }
@@ -222,7 +257,7 @@ jobs:
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-windows
+          name: release-windows-${{ matrix.arch }}
           path: release/*
           if-no-files-found: error
           retention-days: 14
@@ -260,12 +295,20 @@ jobs:
           npm ci --prefix frontend
       - name: Build, sign, notarize, and package
         shell: bash
+        env:
+          HOSTED_ALLOCATOR_URL: ${{ vars.SOHA_HOSTED_ALLOCATOR_URL }}
         run: |
           set -euo pipefail
           public_key="${PROD_PUBLIC_KEY}"
           if [[ "${MODE}" == 'test' ]]; then public_key="${TEST_PUBLIC_KEY}"; fi
           ldflags="-X main.appBuildVersion=${VERSION} -X main.appUpdateMode=${MODE} -X main.appUpdatePublicKey=${public_key}"
-          wails3 task darwin:package ARCH=arm64 RELEASE_LDFLAGS="${ldflags}"
+          service_flags="-X main.serviceVersion=${VERSION}"
+          if [[ "${MODE}" == 'production' && -n "${HOSTED_ALLOCATOR_URL}" ]]; then
+            [[ "${HOSTED_ALLOCATOR_URL}" =~ ^https://[A-Za-z0-9._:/%-]+$ ]]
+            ldflags+=" -X main.hostedAllocatorURL=${HOSTED_ALLOCATOR_URL}"
+            service_flags+=" -X main.hostedAllocatorURL=${HOSTED_ALLOCATOR_URL}"
+          fi
+          wails3 task darwin:package ARCH=arm64 RELEASE_LDFLAGS="${ldflags}" SERVICE_LDFLAGS="${service_flags}"
           mkdir -p release
           zip_path="release/soha-app-v${VERSION}-darwin-arm64.zip"
 
@@ -353,13 +396,21 @@ jobs:
           npm ci --prefix frontend
       - name: Build and package
         shell: bash
+        env:
+          HOSTED_ALLOCATOR_URL: ${{ vars.SOHA_HOSTED_ALLOCATOR_URL }}
         run: |
           set -euo pipefail
           public_key="${PROD_PUBLIC_KEY}"
           if [[ "${MODE}" == 'test' ]]; then public_key="${TEST_PUBLIC_KEY}"; fi
           sed -E -i "s/^version: \"[^\"]+\"/version: \"${VERSION}\"/" build/linux/nfpm/nfpm.yaml
           ldflags="-X main.appBuildVersion=${VERSION} -X main.appUpdateMode=${MODE} -X main.appUpdatePublicKey=${public_key}"
-          wails3 task linux:create:deb ARCH=amd64 RELEASE_LDFLAGS="${ldflags}"
+          service_flags=''
+          if [[ "${MODE}" == 'production' && -n "${HOSTED_ALLOCATOR_URL}" ]]; then
+            [[ "${HOSTED_ALLOCATOR_URL}" =~ ^https://[A-Za-z0-9._:/%-]+$ ]]
+            ldflags+=" -X main.hostedAllocatorURL=${HOSTED_ALLOCATOR_URL}"
+            service_flags="-X main.hostedAllocatorURL=${HOSTED_ALLOCATOR_URL}"
+          fi
+          wails3 task linux:create:deb ARCH=amd64 RELEASE_LDFLAGS="${ldflags}" SERVICE_LDFLAGS="${service_flags}"
           deb="$(find bin -maxdepth 1 -type f -name '*.deb' -print -quit)"
           test -n "${deb}"
           test "$(dpkg-deb --field "${deb}" Version)" = "${VERSION}"
@@ -444,7 +495,7 @@ jobs:
             printf 'Internal Soha App updater validation build %s.\n' "${VERSION}" > "${RUNNER_TEMP}/release-notes.md"
           fi
           args=(
-            build --dir release --version "${VERSION}" --channel "${CHANNEL}"
+            build --windows-enterprise --dir release --version "${VERSION}" --channel "${CHANNEL}"
             --notes-file "${RUNNER_TEMP}/release-notes.md"
             --published-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             --private-key "${RUNNER_TEMP}/update-private.key"
@@ -500,7 +551,7 @@ jobs:
           mkdir -p downloaded previous
           gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir downloaded
           printf '%s' "${PROD_PUBLIC_KEY}" | base64 --decode > "${RUNNER_TEMP}/update-public.key"
-          args=(verify --dir downloaded --public-key "${RUNNER_TEMP}/update-public.key")
+          args=(verify --windows-enterprise --dir downloaded --public-key "${RUNNER_TEMP}/update-public.key")
           if find downloaded -maxdepth 1 -type f -name '*.bsdiff' -print -quit | grep -q .; then
             previous_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
             gh release download "${previous_tag}" --repo "${GITHUB_REPOSITORY}" --dir previous --pattern 'soha-app-v*-windows-amd64.exe'
@@ -526,12 +577,22 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path downloaded | Out-Null
-          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --dir downloaded --pattern "soha-app-v$env:VERSION-windows-amd64*.exe" --pattern "soha-app-service-v$env:VERSION-windows-amd64.exe"
-          $assets = @(Get-ChildItem downloaded/*.exe)
-          if ($assets.Count -ne 3) { throw "Expected three Windows executables, found $($assets.Count)" }
-          foreach ($asset in $assets) {
-            $signature = Get-AuthenticodeSignature $asset.FullName
-            if ($signature.Status -ne 'Valid') { throw "$($asset.Name) signature is $($signature.Status)" }
+          $names = foreach ($arch in @('amd64', 'arm64')) {
+            "soha-app-v${env:VERSION}-windows-$arch.exe"
+            "soha-app-service-v${env:VERSION}-windows-$arch.exe"
+            "soha-app-v${env:VERSION}-windows-$arch-installer.exe"
+            "soha-app-v${env:VERSION}-windows-$arch-installer.msi"
+          }
+          $patterns = foreach ($name in $names) { '--pattern'; $name }
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --dir downloaded @patterns
+          if ($LASTEXITCODE -ne 0) { throw 'Could not re-download all Windows release assets' }
+          $expectedThumbprint = $null
+          foreach ($name in $names) {
+            $asset = Get-Item -LiteralPath (Join-Path downloaded $name)
+            $signature = Get-AuthenticodeSignature -LiteralPath $asset.FullName
+            if ($signature.Status -ne 'Valid') { throw "$name signature is $($signature.Status)" }
+            if ($null -eq $expectedThumbprint) { $expectedThumbprint = $signature.SignerCertificate.Thumbprint }
+            if ($signature.SignerCertificate.Thumbprint -ne $expectedThumbprint) { throw "$name has a different publisher certificate" }
           }
 
   verify-macos-signatures:

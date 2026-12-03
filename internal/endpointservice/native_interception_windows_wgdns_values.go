@@ -154,9 +154,8 @@ func (d *winNativeWGState) prepare(ctx context.Context, s nativeSession, expecte
 	if expected.PublicKey == "" || raw.PublicKey == "" || iface.Name != endpointInterfaceName || iface.ID == "" || iface.Index == 0 {
 		return nil, errors.New("WG grant is not verified")
 	}
-	normalized := raw
-	normalized.Peer.Endpoint = expected.Peer.Endpoint
-	if !reflect.DeepEqual(normalized, expected) {
+	normalized := raw.withSinglePeerEndpoint(expected.Peer.Endpoint)
+	if !reflect.DeepEqual(normalizeTunnelReadback(normalized), normalizeTunnelReadback(expected)) {
 		return nil, errors.New("actual WG state differs from original grant")
 	}
 	nonce := make([]byte, 16)
@@ -207,7 +206,7 @@ func winNativeWGGrant(ctx context.Context, c nativeChange, p winNativeWGProof, o
 		if family == 4 {
 			target = netip.MustParseAddr("127.0.0.1")
 		}
-		if !slices.Equal(actual, original) && !(len(actual) == 1 && actual[0] == target) {
+		if !slices.Equal(actual, original) && (len(actual) != 1 || actual[0] != target) {
 			return errors.New("another WG DNS family changed externally")
 		}
 	}
@@ -276,8 +275,7 @@ func (d *winNativeWGState) compare(ctx context.Context, s nativeSession, c nativ
 		return r, errors.New("original WG interface disappeared")
 	}
 	if expected.PublicKey != "" {
-		canonical := expected
-		canonical.Peer.Endpoint = p.Endpoint
+		canonical := expected.withSinglePeerEndpoint(p.Endpoint)
 		if expected.Peer.Endpoint != p.DeclaredEndpoint || readbackHash(canonical) != p.Grant {
 			return r, errors.New("current WG grant differs from journaled original grant")
 		}
@@ -438,9 +436,8 @@ func winNativePeerValue(actual, wanted TunnelReadback, pin string) (netip.AddrPo
 	if wanted.PublicKey == "" || actual.PublicKey == "" || pin != "" && actual.Peer.Endpoint != pin {
 		return netip.AddrPort{}, errors.New("WG peer differs from trusted grant pin")
 	}
-	normalized := actual
-	normalized.Peer.Endpoint = wanted.Peer.Endpoint
-	if !reflect.DeepEqual(normalized, wanted) {
+	normalized := actual.withSinglePeerEndpoint(wanted.Peer.Endpoint)
+	if !reflect.DeepEqual(normalizeTunnelReadback(normalized), normalizeTunnelReadback(wanted)) {
 		return netip.AddrPort{}, errors.New("WG peer readback differs from complete trusted grant")
 	}
 	return endpoint, nil

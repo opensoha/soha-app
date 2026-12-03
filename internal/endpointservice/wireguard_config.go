@@ -12,7 +12,14 @@ func renderWireGuardConfig(plan TunnelPlan) []byte {
 	if len(plan.DNSServers) != 0 {
 		fmt.Fprintf(&config, "DNS = %s\n", strings.Join(plan.DNSServers, ", "))
 	}
-	fmt.Fprintf(&config, "MTU = %d\n\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\nEndpoint = %s\nPersistentKeepalive = %d\n", plan.MTU, plan.Peer.PublicKey, strings.Join(plan.Peer.AllowedIPs, ", "), plan.Peer.Endpoint, plan.Peer.PersistentKeepaliveSeconds)
+	fmt.Fprintf(&config, "MTU = %d\n", plan.MTU)
+	for _, peer := range tunnelPeers(plan.Peer, plan.Peers) {
+		fmt.Fprintf(&config, "\n[Peer]\nPublicKey = %s\nAllowedIPs = %s\n", peer.PublicKey, strings.Join(peer.AllowedIPs, ", "))
+		if peer.Endpoint != "" {
+			fmt.Fprintf(&config, "Endpoint = %s\n", peer.Endpoint)
+		}
+		fmt.Fprintf(&config, "PersistentKeepalive = %d\n", peer.PersistentKeepaliveSeconds)
+	}
 	return []byte(config.String())
 }
 

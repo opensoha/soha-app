@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,13 +26,14 @@ type nativeGuard struct {
 	binding    *nativeEgressBinding
 	blocked    bool
 	sockets    map[net.Conn]struct{}
-	clients    []*http.Transport
+	clients    []interface{ CloseIdleConnections() }
 	closeGate  func()
 	leaseTimer *time.Timer
 	dialSocket func(context.Context, *net.Dialer, string, string) (net.Conn, error)
 	dials      uint64
 }
 type nativeEgressBinding struct {
+	splitDNS *splitDNSCoordinator
 	lease    *atomic.Int64
 	uiLease  *atomic.Int64
 	snapshot nativeSnapshot
@@ -60,7 +62,7 @@ func (g *nativeGuard) set(b *nativeEgressBinding, blocked bool) {
 	}
 	sockets := g.sockets
 	g.sockets = map[net.Conn]struct{}{}
-	clients := append([]*http.Transport(nil), g.clients...)
+	clients := append([]interface{ CloseIdleConnections() }(nil), g.clients...)
 	closeGate := g.closeGate
 	g.mu.Unlock()
 	if blocked && closeGate != nil {
@@ -77,10 +79,26 @@ func (g *nativeGuard) attach(client *http.Client) error {
 	if client == nil {
 		return nil
 	}
+	if transport, ok := client.Transport.(*managedEndpointTransport); ok {
+		transport.attach(g.wrapTransport)
+		g.mu.Lock()
+		g.clients = append(g.clients, transport)
+		g.mu.Unlock()
+		return nil
+	}
 	t, ok := client.Transport.(*http.Transport)
 	if !ok {
 		return errors.New("native transport must be an owned HTTP transport")
 	}
+	t = g.wrapTransport(t)
+	client.Transport = t
+	g.mu.Lock()
+	g.clients = append(g.clients, t)
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *nativeGuard) wrapTransport(t *http.Transport) *http.Transport {
 	t = t.Clone()
 	originalProxy := t.Proxy
 	t.Proxy = func(request *http.Request) (*url.URL, error) {
@@ -93,11 +111,7 @@ func (g *nativeGuard) attach(client *http.Client) error {
 		return originalProxy(request)
 	}
 	t.DialContext = g.DialContext
-	client.Transport = t
-	g.mu.Lock()
-	g.clients = append(g.clients, t)
-	g.mu.Unlock()
-	return nil
+	return t
 }
 func nativeNetworkHash(s nativeSnapshot) [32]byte {
 	raw, _ := json.Marshal(struct {
@@ -126,8 +140,13 @@ func (g *nativeGuard) state(ctx context.Context) (*nativeEgressBinding, error) {
 		g.set(nil, true)
 		return nil, errors.New("native session or lease expired")
 	}
-	current, err := g.platform.Snapshot(ctx, b.session)
-	if err != nil || nativeNetworkHash(current) != nativeNetworkHash(b.snapshot) {
+	current, dynamic, err := g.snapshotWithDynamicRoutes(ctx, b)
+	baseline := b.snapshot
+	if b.splitDNS != nil {
+		current = nativeWithoutDynamicRoutes(current, b.wg, dynamic)
+		baseline = nativeWithoutDynamicRoutes(baseline, b.wg, b.wg.dynamicRoutes)
+	}
+	if err != nil || nativeNetworkHash(current) != nativeNetworkHash(baseline) {
 		g.set(nil, true)
 		return nil, errors.New("native network generation changed")
 	}
@@ -231,11 +250,31 @@ func (g *nativeGuard) DialPinned(ctx context.Context, network string, remote net
 		}
 		return g.dialInternal(ctx, network, remote)
 	}
-	exit, err := g.platform.SelectExit(ctx, remote.Addr(), b.snapshot, b.wg)
+	snapshot, wg := b.snapshot, b.wg
+	var dynamic []dynamicVPNRoute
+	if b.splitDNS != nil {
+		dynamic = b.splitDNS.dynamicRoutes()
+	}
+	for _, route := range dynamic {
+		if !route.Prefix.Contains(remote.Addr()) {
+			continue
+		}
+		snapshot, _, err = g.snapshotWithDynamicRoutes(ctx, b)
+		if err != nil {
+			return nil, err
+		}
+		wg.Routes = append(slices.Clone(wg.Routes), route.Prefix.String())
+		wg.Peers = cloneTunnelPeers(tunnelPeers(wg.Peer, wg.Peers))
+		for i := range wg.Peers {
+			wg.Peers[i].AllowedIPs = append(wg.Peers[i].AllowedIPs, route.Prefix.String())
+		}
+		break
+	}
+	exit, err := g.platform.SelectExit(ctx, remote.Addr(), snapshot, wg)
 	if err != nil {
 		return nil, err
 	}
-	if exit.Interface.ID == "" || exit.Interface.Index == 0 || exit.Interface.Kind != "physical" && !exit.ViaWG || exit.Generation != b.snapshot.Generation {
+	if exit.Interface.ID == "" || exit.Interface.Index == 0 || exit.Interface.Kind != "physical" && !exit.ViaWG || exit.Generation != snapshot.Generation {
 		return nil, errors.New("ambiguous native exit")
 	}
 	if exit.Source.IsValid() && exit.Source.BitLen() != remote.Addr().BitLen() {
@@ -292,10 +331,20 @@ func (g *nativeGuard) DialPinned(ctx context.Context, network string, remote net
 	return c, nil
 }
 func nativeLookup(c MihomoConfiguration) func(context.Context, string, string) ([]netip.Addr, error) {
+	lookup := net.DefaultResolver.LookupNetIP
 	if c.Egress != nil {
-		return c.Egress.LookupNetIP
+		lookup = c.Egress.LookupNetIP
 	}
-	return net.DefaultResolver.LookupNetIP
+	if c.splitDNSLookup == nil {
+		return lookup
+	}
+	return func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		name, err := nativeDNSName(host)
+		if err == nil && c.splitDNSState.match(name) != nil {
+			return c.splitDNSLookup.lookup(ctx, network, name)
+		}
+		return lookup(ctx, network, host)
+	}
 }
 func nativeDial(c MihomoConfiguration, ctx context.Context, network, address string) (net.Conn, error) {
 	if c.Egress != nil {
@@ -383,7 +432,7 @@ func (g *nativeGuard) expireUIScope(lease *atomic.Int64) {
 	sockets := g.sockets
 	g.sockets = map[net.Conn]struct{}{}
 	closeGate := g.closeGate
-	clients := append([]*http.Transport(nil), g.clients...)
+	clients := append([]interface{ CloseIdleConnections() }(nil), g.clients...)
 	g.mu.Unlock()
 	if closeGate != nil {
 		closeGate()
@@ -437,7 +486,7 @@ func (g *nativeGuard) expireLease(expected *nativeEgressBinding) {
 	g.leaseTimer = nil
 	sockets := g.sockets
 	g.sockets = map[net.Conn]struct{}{}
-	clients := append([]*http.Transport(nil), g.clients...)
+	clients := append([]interface{ CloseIdleConnections() }(nil), g.clients...)
 	closeGate := g.closeGate
 	g.mu.Unlock()
 	if closeGate != nil {
@@ -449,4 +498,35 @@ func (g *nativeGuard) expireLease(expected *nativeEgressBinding) {
 	for _, t := range clients {
 		t.CloseIdleConnections()
 	}
+}
+
+func nativeWithoutDynamicRoutes(snapshot nativeSnapshot, wg TunnelReadback, routes []dynamicVPNRoute) nativeSnapshot {
+	if len(routes) == 0 {
+		return snapshot
+	}
+	snapshot.Routes = slices.DeleteFunc(slices.Clone(snapshot.Routes), func(r nativeRoute) bool {
+		if r.Interface.Kind != "tunnel" || len(wg.Addresses) == 0 || len(r.Interface.Addresses) != len(wg.Addresses) {
+			return false
+		}
+		for _, address := range r.Interface.Addresses {
+			if !slices.Contains(wg.Addresses, address.String()) {
+				return false
+			}
+		}
+		return slices.ContainsFunc(routes, func(route dynamicVPNRoute) bool { return route.Prefix == r.Destination })
+	})
+	return snapshot
+}
+
+func (g *nativeGuard) snapshotWithDynamicRoutes(ctx context.Context, b *nativeEgressBinding) (nativeSnapshot, []dynamicVPNRoute, error) {
+	var routes []dynamicVPNRoute
+	if b.splitDNS != nil {
+		b.splitDNS.mu.Lock()
+		defer b.splitDNS.mu.Unlock()
+		for _, route := range b.splitDNS.routes {
+			routes = append(routes, route)
+		}
+	}
+	snapshot, err := g.platform.Snapshot(ctx, b.session)
+	return snapshot, routes, err
 }

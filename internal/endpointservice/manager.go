@@ -54,18 +54,21 @@ type Telemetry interface {
 }
 
 type ManagerOptions struct {
-	Channels               *ChannelManager
-	ControlURL             string
-	ConfigurationStatePath string
-	Admission              *AdmissionManager
-	UIPresence             *UIProcessPresence
-	CheckVPNHealth         func(context.Context) error
-	RuntimeID              string
-	DeviceID               string
-	PollInterval           time.Duration
-	HeartbeatInterval      time.Duration
-	RenewBefore            time.Duration
-	MaxClockSkew           time.Duration
+	Channels                   *ChannelManager
+	ControlURL                 string
+	ConfigurationStatePath     string
+	Admission                  *AdmissionManager
+	UIPresence                 *UIProcessPresence
+	RequireManagedLogin        bool
+	ManagedCredentialExpiry    func() time.Time
+	ManagedCredentialsReleased func() bool
+	CheckVPNHealth             func(context.Context) error
+	RuntimeID                  string
+	DeviceID                   string
+	PollInterval               time.Duration
+	HeartbeatInterval          time.Duration
+	RenewBefore                time.Duration
+	MaxClockSkew               time.Duration
 }
 
 type ConnectInput struct {
@@ -82,6 +85,10 @@ type ConnectInput struct {
 }
 
 type Status struct {
+	PathMode               string           `json:"pathMode,omitempty"`
+	ActiveRelayID          string           `json:"activeRelayId,omitempty"`
+	RoutingFlavor          string           `json:"routingFlavor,omitempty"`
+	CoexistenceMode        string           `json:"coexistenceMode,omitempty"`
 	ChannelControls        *ChannelStatus   `json:"channelControls,omitempty"`
 	PresenceState          string           `json:"presenceState,omitempty"`
 	PresenceLastReceivedAt *time.Time       `json:"presenceLastReceivedAt,omitempty"`
@@ -155,6 +162,9 @@ type Manager struct {
 func NewManager(options ManagerOptions, control RuntimeControl, executor ConfigurationExecutor, telemetry Telemetry, logger *slog.Logger) (*Manager, error) {
 	if !identifierPattern.MatchString(options.RuntimeID) || !identifierPattern.MatchString(options.DeviceID) || control == nil || executor == nil || logger == nil || options.PollInterval <= 0 || options.PollInterval > 5*time.Minute || options.HeartbeatInterval <= 0 || options.HeartbeatInterval > 5*time.Minute || options.RenewBefore <= 0 || options.RenewBefore > 2*time.Minute || options.MaxClockSkew <= 0 || options.MaxClockSkew > 5*time.Minute {
 		return nil, errors.New("endpoint manager dependencies and intervals are invalid")
+	}
+	if options.RequireManagedLogin && (options.UIPresence == nil || options.UIPresence.strict == nil || options.ManagedCredentialExpiry == nil || options.ManagedCredentialsReleased == nil) {
+		return nil, errors.New("endpoint manager requires protected onboarding and login state")
 	}
 	now := time.Now
 	manager := &Manager{options: options, control: control, executor: executor, telemetry: telemetry, logger: logger, now: now, startedAt: now().UTC(), intervalJitter: runtimeIntervalJitter, heartbeatWait: waitFor, pollInterval: options.PollInterval, heartbeatInterval: options.HeartbeatInterval, presenceBootID: randomID(), disabled: true, status: Status{State: StateDisconnected, RuntimeID: options.RuntimeID, DeviceID: options.DeviceID}}
@@ -284,7 +294,7 @@ func (manager *Manager) disconnectLocked(ctx context.Context, reason string) (St
 	stateErr := manager.beginVPNCleanup(sessionID, leaseIDs, reason)
 	localErr := manager.executor.Disable(ctx)
 	var remoteErr error
-	if sessionID != "" && len(leaseIDs) != 0 {
+	if sessionID != "" && len(leaseIDs) != 0 && (manager.options.ManagedCredentialsReleased == nil || !manager.options.ManagedCredentialsReleased()) {
 		remoteErr = manager.control.Revoke(ctx, LeaseRevoke{SessionID: sessionID, LeaseIDs: leaseIDs, ReasonCode: reason, EffectiveAt: manager.now().UTC()})
 	}
 	if localErr == nil && remoteErr == nil {
@@ -313,6 +323,7 @@ func (manager *Manager) Cycle(ctx context.Context) error {
 	now := manager.now().UTC()
 	manager.stateMu.RLock()
 	cleanupReason := manager.cleanupReason
+	disabled := manager.disabled
 	active := manager.status.SessionID != ""
 	sessionExpired := active && !manager.sessionUntil.IsZero() && !manager.sessionUntil.After(now)
 	expired := (active || !manager.disabled) && !manager.status.ValidUntil.IsZero() && !manager.status.ValidUntil.After(now)
@@ -321,6 +332,13 @@ func (manager *Manager) Cycle(ctx context.Context) error {
 	if cleanupReason != "" {
 		_, err := manager.disconnectLocked(ctx, cleanupReason)
 		return err
+	}
+	if manager.options.RequireManagedLogin && !manager.hasManagedLogin(now) {
+		if active || !disabled {
+			_, err := manager.disconnectLocked(ctx, "endpoint_onboarding_login_required")
+			return err
+		}
+		return nil
 	}
 	if sessionExpired {
 		_, err := manager.disconnectLocked(ctx, "lease_expired")
@@ -492,6 +510,15 @@ func (manager *Manager) nextPollDelay(now time.Time) time.Duration {
 	if !active {
 		deadlines = deadlines[:1]
 	}
+	if manager.options.RequireManagedLogin {
+		deadlines = append(deadlines, manager.options.ManagedCredentialExpiry())
+		_, observed := manager.options.UIPresence.strict.snapshot(now)
+		if observed == nil {
+			delay = min(delay, 5*time.Second)
+		} else {
+			deadlines = append(deadlines, observed.Add(uiPresenceTTL))
+		}
+	}
 	for _, deadline := range deadlines {
 		if deadline.IsZero() {
 			continue
@@ -501,6 +528,18 @@ func (manager *Manager) nextPollDelay(now time.Time) time.Duration {
 		}
 	}
 	return delay
+}
+
+func (manager *Manager) hasManagedLogin(now time.Time) bool {
+	presence := manager.options.UIPresence
+	if presence == nil || presence.strict == nil {
+		return false
+	}
+	if manager.options.RequireManagedLogin && !manager.options.ManagedCredentialExpiry().After(now) {
+		return false
+	}
+	login, _ := presence.strict.snapshot(now)
+	return login != nil
 }
 
 func (manager *Manager) applyRuntimeIntervals(intervals *RuntimeIntervals) {
@@ -557,6 +596,18 @@ func (manager *Manager) Status() Status {
 		status.SessionValidUntil = &until
 	}
 	manager.stateMu.RUnlock()
+	if runtime, ok := manager.executor.(interface{ PathReadback() *WireGuardPathReadback }); ok {
+		if paths := runtime.PathReadback(); paths != nil && len(paths.Observations) > 0 {
+			status.PathMode = paths.Observations[0].Mode
+			status.ActiveRelayID = paths.Observations[0].RelayID
+			for _, path := range paths.Observations[1:] {
+				if path.Mode != status.PathMode || path.RelayID != status.ActiveRelayID {
+					status.PathMode, status.ActiveRelayID = "unknown", ""
+					break
+				}
+			}
+		}
+	}
 	status.ResourceIDs = slices.Clone(status.ResourceIDs)
 	status.ProbeResults = slices.Clone(status.ProbeResults)
 	for i := range status.ProbeResults {
@@ -700,8 +751,14 @@ func (manager *Manager) syncConfiguration(ctx context.Context) error {
 				manager.appliedVersion = 0
 				manager.stateMu.Unlock()
 				manager.degrade(fallback(outcome.ReasonCode, "endpoint_readback_mismatch"))
-				report := ConfigurationApplied{ConfigurationVersion: desired.ConfigurationVersion, PolicyVersion: desired.PolicyVersion, Status: outcome.Status, ReadbackHash: outcome.ReadbackHash, ReasonCode: outcome.ReasonCode}
+				report := ConfigurationApplied{ConfigurationVersion: desired.ConfigurationVersion, PolicyVersion: desired.PolicyVersion, Status: outcome.Status, ReadbackHash: outcome.ReadbackHash, ReasonCode: outcome.ReasonCode, VPNConnectivity: outcome.VPNConnectivity}
 				return errors.Join(errors.New("endpoint configuration drifted"), manager.control.Report(ctx, report), manager.rejectConfiguration(ctx, "endpoint_readback_mismatch"))
+			}
+			if outcome.VPNConnectivity != nil {
+				report := ConfigurationApplied{ConfigurationVersion: desired.ConfigurationVersion, PolicyVersion: desired.PolicyVersion, Status: outcome.Status, ReadbackHash: outcome.ReadbackHash, VPNConnectivity: outcome.VPNConnectivity}
+				if err := manager.control.Report(ctx, report); err != nil {
+					return err
+				}
 			}
 		}
 		localStopped := manager.proxyLocallyStopped()
@@ -723,7 +780,7 @@ func (manager *Manager) syncConfiguration(ctx context.Context) error {
 		}
 	}
 	outcome := manager.executor.Apply(ctx, desired, now)
-	report := ConfigurationApplied{ConfigurationVersion: desired.ConfigurationVersion, PolicyVersion: desired.PolicyVersion, Status: outcome.Status, ReadbackHash: outcome.ReadbackHash, ReasonCode: outcome.ReasonCode}
+	report := ConfigurationApplied{ConfigurationVersion: desired.ConfigurationVersion, PolicyVersion: desired.PolicyVersion, Status: outcome.Status, ReadbackHash: outcome.ReadbackHash, ReasonCode: outcome.ReasonCode, VPNConnectivity: outcome.VPNConnectivity}
 	if manager.deliverProjectionReceipt(ctx, desired, outcome.Status, outcome.ReasonCode) != nil {
 		return manager.rejectConfiguration(ctx, "projection_receipt_failed")
 	}
@@ -799,6 +856,11 @@ func (manager *Manager) renew(ctx context.Context, now time.Time) error {
 
 func applyDesiredStatus(status *Status, desired ConfigurationDesired) {
 	previousDiagnostic := status.Diagnostic
+	status.RoutingFlavor, status.CoexistenceMode = "", ""
+	if wg := desired.WireGuard; wg != nil {
+		status.RoutingFlavor = fallback(wg.RoutingFlavor, "split")
+		status.CoexistenceMode = effectiveVPNCoexistence(wg)
+	}
 	status.ConfigurationVersion, status.PolicyVersion, status.ValidUntil = desired.ConfigurationVersion, desired.PolicyVersion, desired.ValidUntil.UTC()
 	if desired.Mihomo != nil {
 		until := desired.ValidUntil

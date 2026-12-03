@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/opensoha/soha-app/internal/endpointservice"
@@ -29,10 +30,19 @@ const (
 )
 
 var serviceVersion string
+var hostedAllocatorURL string
+var onboardingPublisherSHA256 string
 
 func main() { os.Exit(run(os.Args[1:])) }
 
 func run(args []string) int {
+	if len(args) == 2 && args[0] == "legacy-worker" {
+		if err := runLegacyWorker(args[1]); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
 	if handled, err := endpointservice.RunNativeInterceptionUserHelper(args); handled {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "Native user operation failed")
@@ -56,6 +66,10 @@ func run(args []string) int {
 		err = runService(true)
 	case "install":
 		err = installService()
+	case "install-check":
+		err = checkServiceReadiness()
+	case "legacy-preflight", "legacy-stop", "legacy-restore", "legacy-commit":
+		err = invokeLegacyMigration(command)
 	case "uninstall":
 		err = uninstallService()
 	case "start":
@@ -66,12 +80,7 @@ func run(args []string) int {
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"name": "soha-app-service", "version": resolvedVersion()})
 		return 0
 	case "channel-removal-check":
-		path, pathErr := serviceConfigPath()
-		if pathErr != nil {
-			err = pathErr
-		} else {
-			err = endpointservice.CheckNativeChannelRemoval(path)
-		}
+		err = invokeLegacyMigration(command)
 	case "clipboard-guard":
 		err = endpointservice.RunClipboardGuard(os.Stdin, os.Stdout)
 	case "eap-user-helper":
@@ -126,14 +135,19 @@ type serviceHandler struct {
 
 func (handler *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	changes <- svc.Status{State: svc.StartPending}
-	runtime, err := newEndpointRuntime(handler.configPath, resolvedVersion(), handler.logger)
+	run, err := handler.prepareRuntime()
 	if err != nil {
 		handler.logger.Error("endpoint service initialization failed", "event", "endpoint_service.initialization.failed", "error", err.Error())
 		return false, 1
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	if executable, err := os.Executable(); err == nil {
+		if err := endpointservice.StartHostedAliasIPC(ctx, executable, hostedAllocatorURL, handler.logger); err != nil {
+			handler.logger.Warn("hosted device alias unavailable", "event", "endpoint_service.hosted_alias.unavailable")
+		}
+	}
 	done := make(chan error, 1)
-	go func() { done <- runtime.Run(ctx) }()
+	go func() { done <- run(ctx) }()
 	status := svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 	changes <- status
 	for {
@@ -171,6 +185,125 @@ func (handler *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeReq
 	}
 }
 
+func (handler *serviceHandler) prepareRuntime() (func(context.Context) error, error) {
+	if _, err := os.Lstat(handler.configPath); errors.Is(err, os.ErrNotExist) {
+		if onboardingPublisherSHA256 != "" {
+			executable, err := os.Executable()
+			if err != nil {
+				return nil, err
+			}
+			onboarding, err := endpointservice.NewWindowsOnboardingService(onboardingPublisherSHA256, executable, resolvedVersion())
+			if err != nil {
+				return nil, err
+			}
+			onboarding.SetEnrollmentCapabilities(windowsEnrollmentCapabilities)
+			return func(ctx context.Context) error { return runEndpointOnboarding(ctx, onboarding, handler.logger) }, nil
+		}
+		listener, err := endpointservice.ListenBootstrapIPC()
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context) error {
+			return endpointservice.ServeBootstrapIPC(ctx, listener, handler.logger)
+		}, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if err := endpointservice.VerifyWindowsServiceConfig(handler.configPath); err != nil {
+		return nil, err
+	}
+	runtime, err := newEndpointRuntime(handler.configPath, resolvedVersion(), handler.logger)
+	if err != nil {
+		return nil, err
+	}
+	return runtime.Run, nil
+}
+
+func checkServiceReadiness() error {
+	manager, service, err := openService()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = manager.Disconnect() }()
+	defer func() { _ = service.Close() }()
+	if err := checkServiceImage(service); err != nil {
+		return err
+	}
+	if err := invokeLegacyMigration("install-check"); err != nil {
+		return err
+	}
+	status, err := installedServiceStatus()
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(status)
+}
+
+func checkInstalledEnrollment(maintenance endpointservice.WindowsEndpointMaintenance) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	status, err := endpointservice.CallWindowsMaintenanceIPC(ctx, "status")
+	if err != nil {
+		return err
+	}
+	switch maintenance.Mode {
+	case endpointservice.WindowsMaintenanceManual, endpointservice.WindowsMaintenanceActive:
+		if maintenance.Config == nil || status.State == endpointservice.StateAwaitingEnrollment ||
+			status.RuntimeID != maintenance.Config.RuntimeID || status.DeviceID != maintenance.Config.DeviceID {
+			return errors.New("the Soha Network Service runtime does not match its protected enrollment")
+		}
+		return nil
+	case endpointservice.WindowsMaintenanceBootstrap, endpointservice.WindowsMaintenancePending:
+		if status.State != endpointservice.StateAwaitingEnrollment || status.Diagnostic != "" {
+			return errors.New("the Soha Network Service did not enter enrollment mode")
+		}
+	case endpointservice.WindowsMaintenanceRecovery:
+		// Credential confirmation can hold the runtime lock while the
+		// protected record independently establishes recovery mode.
+		if status.State != endpointservice.StateAwaitingEnrollment ||
+			status.Diagnostic != "" && status.Diagnostic != "endpoint_credentials_recovery_required" {
+			return errors.New("the Soha Network Service did not enter protected credential recovery")
+		}
+	default:
+		return errors.New("unexpected protected enrollment mode")
+	}
+	_, err = endpointservice.CallWindowsMaintenanceIPC(ctx, "disconnect")
+	var ipcErr *endpointservice.IPCError
+	if !errors.As(err, &ipcErr) || ipcErr.Code != "endpoint_not_enrolled" {
+		return errors.New("endpoint awaiting enrollment or recovery accepted a network operation")
+	}
+	return nil
+}
+
+func checkServiceImage(service *mgr.Service) error {
+	status, err := service.Query()
+	if err != nil {
+		return err
+	}
+	if status.State != svc.Running || status.ProcessId == 0 {
+		return errors.New("the Soha Network Service is not running")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, status.ProcessId)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = windows.CloseHandle(process) }()
+
+	name := make([]uint16, 32768)
+	size := uint32(len(name))
+	if err := windows.QueryFullProcessImageName(process, 0, &name[0], &size); err != nil {
+		return err
+	}
+	if !strings.EqualFold(filepath.Clean(windows.UTF16ToString(name[:size])), filepath.Clean(executable)) {
+		return errors.New("the Soha Network Service is running a different installed executable")
+	}
+	return nil
+}
+
 func serviceConfigPath() (string, error) {
 	programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, windows.KF_FLAG_DEFAULT)
 	if err != nil {
@@ -180,20 +313,8 @@ func serviceConfigPath() (string, error) {
 }
 
 func installService() error {
-	configPath, err := serviceConfigPath()
-	if err != nil {
+	if err := invokeLegacyMigration("channel-removal-check"); err != nil {
 		return err
-	}
-	if err := endpointservice.CheckNativeChannelRemoval(configPath); err != nil {
-		return err
-	}
-	configured := true
-	if _, err := os.Stat(configPath); errors.Is(err, os.ErrNotExist) {
-		configured = false
-	} else if err != nil {
-		return fmt.Errorf("inspect service config before installation: %w", err)
-	} else if _, err := endpointservice.LoadConfig(configPath); err != nil {
-		return fmt.Errorf("validate service config before installation: %w", err)
 	}
 	executable, err := os.Executable()
 	if err != nil {
@@ -208,22 +329,22 @@ func installService() error {
 		return err
 	}
 	defer manager.Disconnect()
-	startType := uint32(mgr.StartManual)
-	if configured {
-		startType = mgr.StartAutomatic
-	}
-	configuration := mgr.Config{DisplayName: serviceDisplayName, Description: serviceDescription, StartType: startType, ErrorControl: mgr.ErrorNormal, DelayedAutoStart: configured, SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED}
+	configuration := mgr.Config{ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, DisplayName: serviceDisplayName, Description: serviceDescription, StartType: mgr.StartAutomatic, ErrorControl: mgr.ErrorNormal, DelayedAutoStart: true, SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED}
 	service, err := manager.OpenService(serviceName)
-	created := false
-	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+	created := errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST)
+	switch {
+	case created:
 		service, err = manager.CreateService(serviceName, executable, configuration)
-		created = err == nil
-	} else if err == nil {
-		configuration.BinaryPathName = executable
-		err = service.UpdateConfig(configuration)
-	}
-	if err != nil {
-		return err
+		if err != nil {
+			return fmt.Errorf("create Soha Network Service: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("open Soha Network Service for update: %w", err)
+	default:
+		if err := updateInstalledService(service, configuration, executable); err != nil {
+			_ = service.Close()
+			return fmt.Errorf("update Soha Network Service: %w", err)
+		}
 	}
 	defer service.Close()
 	if created {
@@ -232,16 +353,52 @@ func installService() error {
 			return err
 		}
 	}
-	if !configured {
-		return stopOpenedService(service)
+	status, err := service.Query()
+	if err != nil {
+		return err
 	}
-	if status, err := service.Query(); err == nil && status.State == svc.Running {
-		return nil
+	if status.State == svc.Running {
+		if err := invokeLegacyMigration("install-check"); err == nil {
+			return nil
+		}
+		if err := stopOpenedService(service); err != nil {
+			return err
+		}
 	}
 	if err := service.Start(); err != nil {
 		return err
 	}
-	return waitServiceState(service, svc.Running, 30*time.Second)
+	if err := waitServiceState(service, svc.Running, 30*time.Second); err != nil {
+		return err
+	}
+	return invokeLegacyMigration("install-check")
+}
+
+func installedServiceStatus() (endpointservice.Status, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return endpointservice.CallWindowsMaintenanceIPC(ctx, "status")
+}
+
+func updateInstalledService(service *mgr.Service, config mgr.Config, executable string) error {
+	prior, err := endpointservice.WindowsInstalledServiceImage()
+	if err != nil {
+		return err
+	}
+	if err := endpointservice.VerifyWindowsMigrationImage(prior); err != nil {
+		return err
+	}
+	status, err := service.Query()
+	if err != nil {
+		return err
+	}
+	if status.State == svc.Running {
+		if err := checkServiceImage(service); err != nil {
+			return err
+		}
+	}
+	config.BinaryPathName = windows.EscapeArg(executable)
+	return service.UpdateConfig(config)
 }
 
 func startService() error {
@@ -263,6 +420,9 @@ func startService() error {
 
 func stopService() error {
 	manager, service, err := openService()
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -272,11 +432,7 @@ func stopService() error {
 }
 
 func uninstallService() error {
-	path, err := serviceConfigPath()
-	if err != nil {
-		return err
-	}
-	if err := endpointservice.CheckNativeChannelRemoval(path); err != nil {
+	if err := invokeLegacyMigration("channel-removal-check"); err != nil {
 		return err
 	}
 	manager, err := mgr.Connect()
@@ -292,10 +448,37 @@ func uninstallService() error {
 		return err
 	}
 	defer service.Close()
+	status, err := service.Query()
+	if err != nil {
+		return err
+	}
+	if status.State == svc.Running {
+		if err := checkServiceImage(service); err != nil {
+			return err
+		}
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	installed, err := endpointservice.WindowsInstalledServiceImage()
+	if err != nil || !strings.EqualFold(installed, executable) {
+		return errors.New("uninstall requires the registered Soha Network Service image")
+	}
+	if err := endpointservice.VerifyWindowsMigrationImage(installed); err != nil {
+		return err
+	}
 	if err := stopOpenedService(service); err != nil {
 		return err
 	}
-	if err := endpointservice.FinalizeNativeChannelRemoval(path); err != nil {
+	stopped, err := service.Query()
+	if err != nil {
+		return err
+	}
+	if status.State != svc.Stopped && (stopped.Win32ExitCode != 0 || stopped.ServiceSpecificExitCode != 0) {
+		return errors.New("the Soha Network Service did not confirm network cleanup; keep the service for repair")
+	}
+	if err := invokeLegacyMigration("channel-removal-finalize"); err != nil {
 		return err
 	}
 	if err := service.Delete(); err != nil {
@@ -325,8 +508,10 @@ func stopOpenedService(service *mgr.Service) error {
 	if err != nil || status.State == svc.Stopped {
 		return err
 	}
-	if _, err := service.Control(svc.Stop); err != nil {
-		return err
+	if status.State != svc.StopPending {
+		if _, err := service.Control(svc.Stop); err != nil {
+			return err
+		}
 	}
 	return waitServiceState(service, svc.Stopped, 30*time.Second)
 }
@@ -357,4 +542,12 @@ var _ io.Writer = eventLogWriter{}
 
 func newPlatformSystem(config endpointservice.Config) (*endpointservice.WindowsSystem, error) {
 	return endpointservice.NewWindowsSystem(config.WireGuardExecutable, config.TunnelConfigPath())
+}
+
+func configureBundledComponents(config *endpointservice.Config) error {
+	path, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return config.ConfigureBundledMihomo(filepath.Dir(path))
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"image/png"
 	"path/filepath"
 	"reflect"
@@ -27,14 +28,14 @@ func TestInitialServerConfigurationRestoresBlockedEnvironmentSession(t *testing.
 		t.Fatal(err)
 	}
 	t.Setenv("SOHA_SERVER_URL", "https://soha.example.com")
-	serverURL, locked, source, blocked := initialServerConfiguration(store)
-	if serverURL != "https://soha.example.com" || !locked || source != "environment" || !blocked {
-		t.Fatalf("environment session state = %q, %v, %q, %v", serverURL, locked, source, blocked)
+	config := initialServerConfiguration(context.Background(), store, "", "", unavailableMachineAllocationStore{})
+	if config.ServerURL != "https://soha.example.com" || !config.Locked || config.Source != "environment" || !config.CredentialsBlocked {
+		t.Fatalf("environment session state = %#v", config)
 	}
 
 	t.Setenv("SOHA_SERVER_URL", "https://other.example.com")
-	_, _, _, blocked = initialServerConfiguration(store)
-	if blocked {
+	config = initialServerConfiguration(context.Background(), store, "", "", unavailableMachineAllocationStore{})
+	if config.CredentialsBlocked {
 		t.Fatal("blocked state from another server was reused")
 	}
 }

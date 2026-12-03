@@ -37,6 +37,24 @@ func mihomoRules(configuration MihomoConfiguration) []mihomoRule {
 	if configuration.NativePlan != nil && configuration.NativePlan.ProbeHost != "" {
 		rules = append(rules, mihomoRule{Type: "Domain", Payload: configuration.NativePlan.ProbeHost, Proxy: mihomoGuardProxyName})
 	}
+	for _, host := range configuration.VPNControlHosts {
+		target := mihomoGuardDirectName
+		if configuration.NativePlan != nil {
+			target = "soha-native-physical"
+		}
+		rule := mihomoRule{Type: "Domain", Payload: host, Proxy: target}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			rule.Type, rule.Payload = "IPCIDR", netip.PrefixFrom(ip, ip.BitLen()).String()
+		}
+		rules = append(rules, rule)
+	}
+	for _, dns := range configuration.CorporateDNS {
+		rule := mihomoRule{Type: "Domain", Payload: dns.Domain, Proxy: mihomoVPNProxyName}
+		if dns.Kind == "wildcard_domain" {
+			rule.Type, rule.Payload = "DomainSuffix", strings.TrimPrefix(dns.Domain, "*.")
+		}
+		rules = append(rules, rule)
+	}
 	for _, cidr := range configuration.VPNRoutes {
 		rules = append(rules, mihomoRule{Type: "IPCIDR", Payload: cidr, Proxy: mihomoVPNProxyName})
 	}
@@ -134,7 +152,7 @@ func validateMihomoProtection(configuration *MihomoConfiguration, fakeIP netip.P
 		}
 		seen[host] = true
 	}
-	if len(configuration.VPNRoutes) > 256 || len(configuration.VPNRoutes) > 0 && !validVPNInterfaceName(configuration.VPNInterface) || len(configuration.VPNRoutes) == 0 && configuration.VPNInterface != "" {
+	if len(configuration.VPNRoutes) > 256 || len(configuration.VPNRoutes) > 0 && !validVPNInterfaceName(configuration.VPNInterface) || len(configuration.VPNRoutes) == 0 && len(configuration.VPNKernelRoutes) == 0 && configuration.VPNInterface != "" {
 		return errors.New("mihomo VPN interface binding is invalid")
 	}
 	return nil
@@ -195,7 +213,7 @@ func (controller *MihomoController) proxyGroup(ctx context.Context, configuratio
 		}
 		seen[name] = true
 	}
-	if len(configuration.VPNRoutes) > 0 {
+	if len(configuration.VPNRoutes) > 0 || len(configuration.VPNKernelRoutes) > 0 {
 		vpn, exists := state.Proxies[mihomoVPNProxyName]
 		if !exists || vpn.Type != "Direct" || vpn.Interface != configuration.VPNInterface || vpn.Dialer != "" || len(vpn.All) != 0 {
 			return mihomoProxyState{}, errors.New("mihomo VPN exit binding changed")

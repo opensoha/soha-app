@@ -32,7 +32,7 @@ type winNativeSession struct {
 }
 
 func newNativeInterceptionPlatform(c Config, p *UIProcessPresence) (nativePlatform, error) {
-	if !validSID(c.AllowedUserSID) || c.UIExecutable == "" || !validReadbackHash(c.UICodeIdentity) || p == nil || p.verify == nil {
+	if !validSID(c.AllowedUserSID) || c.UIExecutable == "" || !validWindowsUICodeIdentity(c.UICodeIdentity) || p == nil || p.verify == nil {
 		return nil, errors.New("native interception UI identity is not provisioned")
 	}
 	return &winNativePlatform{config: c, presence: p}, nil

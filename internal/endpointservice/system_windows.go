@@ -3,101 +3,183 @@
 package endpointservice
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
+	"strconv"
 	"sync"
-	"syscall"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/svc/mgr"
-	"golang.zx2c4.com/wireguard/wgctrl"
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-const (
-	tunnelServiceName   = "WireGuardTunnel$" + endpointInterfaceName
-	wireGuardTimeout    = 30 * time.Second
-	wireGuardPollPeriod = 200 * time.Millisecond
-)
+const wireGuardPollPeriod = 200 * time.Millisecond
 
+// The running service owns the adapter handle and all VPN routes on it.
 type WindowsSystem struct {
-	executable       string
-	configPath       string
-	expected         *TunnelPlan
-	nativeDNS        winNativeWGState
-	nativeExpectedMu sync.Mutex
+	executable string
+	configPath string
+
+	lifecycle sync.Mutex
+	mu        sync.Mutex
+	device    *device.Device
+	adapter   windowsAdapter
+	expected  *TunnelPlan
+	nativeDNS winNativeWGState
 }
 
 func NewWindowsSystem(executable, configPath string) (*WindowsSystem, error) {
-	if err := regularFile(executable); err != nil {
-		return nil, fmt.Errorf("WireGuard executable: %w", err)
-	}
 	if !filepath.IsAbs(configPath) || filepath.Base(configPath) != endpointInterfaceName+".conf.dpapi" {
 		return nil, errors.New("WireGuard tunnel config path is invalid")
 	}
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
-		return nil, fmt.Errorf("create endpoint state directory: %w", err)
-	}
-	if err := secureStateDirectory(filepath.Dir(configPath)); err != nil {
-		return nil, fmt.Errorf("secure endpoint state directory: %w", err)
-	}
-	return &WindowsSystem{executable: executable, configPath: configPath}, nil
+	return &WindowsSystem{executable: executable, configPath: filepath.Clean(configPath)}, nil
 }
 
-func (system *WindowsSystem) Apply(ctx context.Context, plan TunnelPlan) error {
-	operationCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+func (system *WindowsSystem) Apply(ctx context.Context, plan TunnelPlan) (result error) {
+	system.lifecycle.Lock()
+	defer system.lifecycle.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	if err := system.Disable(operationCtx); err != nil {
-		return fmt.Errorf("remove previous WireGuard tunnel: %w", err)
+	if err := system.disableRunning(); err != nil {
+		return err
+	}
+	if err := system.stopLegacyTunnel(ctx); err != nil {
+		return err
 	}
 	if err := rejectWindowsRouteConflicts(plan); err != nil {
 		return err
 	}
-	plain := renderWireGuardConfig(plan)
-	defer clear(plain)
-	if err := system.writeConfig(plain); err != nil {
+	peers, err := resolveTunnelPeers(ctx, plan)
+	if err != nil {
 		return err
 	}
+	private, err := wgtypes.ParseKey(plan.PrivateKey)
+	if err != nil {
+		return errors.New("invalid WireGuard private key")
+	}
+	defer clear(private[:])
+
+	system.mu.Lock()
+	defer system.mu.Unlock()
+	native, adapter, err := system.createWindowsAdapter(plan.MTU)
+	if err != nil {
+		return err
+	}
+	system.device = device.NewDevice(native, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	system.adapter = adapter
 	expected := cloneTunnelPlan(plan)
-	system.nativeExpectedMu.Lock()
+	expected.PrivateKey = ""
 	system.expected = &expected
-	system.nativeExpectedMu.Unlock()
-	if err := system.run(operationCtx, "/installtunnelservice", system.configPath); err != nil {
-		system.failClosed()
+	defer func() {
+		if result != nil {
+			result = errors.Join(result, system.closeDevice())
+		}
+	}()
+
+	var config bytes.Buffer
+	fmt.Fprintf(&config, "private_key=%x\nreplace_peers=true\n", private[:])
+	for _, peer := range peers {
+		if err := writeNativePeer(&config, peer); err != nil {
+			return err
+		}
+	}
+	raw := config.Bytes()
+	defer clear(raw)
+	if err := system.device.IpcSetOperation(&config); err != nil {
+		return errors.New("configure Windows WireGuard device failed")
+	}
+	if err := adapter.configure(plan); err != nil {
 		return err
 	}
+	if err := system.device.Up(); err != nil {
+		return fmt.Errorf("start Windows WireGuard device: %w", err)
+	}
+	for _, peer := range peers {
+		key, _ := wgtypes.ParseKey(peer.PublicKey)
+		if p := system.device.LookupPeer(device.NoisePublicKey(key)); p != nil {
+			p.SendKeepalive()
+		}
+	}
+
 	ticker := time.NewTicker(wireGuardPollPeriod)
 	defer ticker.Stop()
 	for {
-		readback, err := system.Readback(operationCtx)
-		if err == nil && reflect.DeepEqual(readback, plan.Readback()) {
+		actual, _, readErr := system.readbackWindows(ctx, "", false)
+		if readErr != nil && !errors.Is(readErr, errWindowsHandshake) {
+			return readErr
+		}
+		actual = declaredNativePeers(actual, &plan)
+		if !reflect.DeepEqual(actual, plan.Readback()) {
+			return errors.New("WireGuard interface state differs from the applied configuration")
+		}
+		if readErr == nil {
 			return nil
 		}
 		select {
-		case <-operationCtx.Done():
-			system.failClosed()
-			return errors.New("WireGuard tunnel did not converge before the deadline")
+		case <-ctx.Done():
+			return errors.Join(readErr, ctx.Err())
 		case <-ticker.C:
 		}
 	}
+}
+
+func resolveWindowsPeer(ctx context.Context, plan TunnelPlan) (netip.AddrPort, error) {
+	host, rawPort, err := net.SplitHostPort(plan.Peer.Endpoint)
+	if err != nil || !validEndpointHost(host) {
+		return netip.AddrPort{}, errors.New("invalid WireGuard endpoint host")
+	}
+	port, err := strconv.ParseUint(rawPort, 10, 16)
+	if err != nil || port == 0 {
+		return netip.AddrPort{}, errors.New("invalid WireGuard endpoint port")
+	}
+	var addresses []netip.Addr
+	if address, parseErr := netip.ParseAddr(host); parseErr == nil {
+		addresses = []netip.Addr{address}
+	} else {
+		addresses, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return netip.AddrPort{}, fmt.Errorf("resolve WireGuard endpoint: %w", err)
+		}
+	}
+	return selectWindowsPeer(addresses, uint16(port), plan)
+}
+
+func selectWindowsPeer(addresses []netip.Addr, port uint16, plan TunnelPlan) (netip.AddrPort, error) {
+	prefixes := make([]netip.Prefix, 0, len(plan.Addresses)+len(plan.Routes))
+	for _, raw := range append(slices.Clone(plan.Addresses), plan.Routes...) {
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return netip.AddrPort{}, err
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	for _, candidate := range addresses {
+		address := candidate.Unmap()
+		if (!address.IsGlobalUnicast() && !address.IsLoopback()) || address.Zone() != "" {
+			continue
+		}
+		if !slices.ContainsFunc(prefixes, func(prefix netip.Prefix) bool { return prefix.Contains(address) }) {
+			return netip.AddrPortFrom(address, port), nil
+		}
+	}
+	return netip.AddrPort{}, errors.New("WireGuard endpoint does not resolve to an address outside the Soha tunnel")
 }
 
 func (system *WindowsSystem) Readback(ctx context.Context) (TunnelReadback, error) {
 	actual, _, err := system.checkedWindowsReadback(ctx, false)
 	return actual, err
 }
+
 func (system *WindowsSystem) NativePeerEndpoint(ctx context.Context, session nativeSession) (netip.AddrPort, error) {
 	if err := winNativeWGSession(session, false, ctx); err != nil {
 		return netip.AddrPort{}, err
@@ -108,121 +190,91 @@ func (system *WindowsSystem) NativePeerEndpoint(ctx context.Context, session nat
 	})
 }
 
-// The numeric endpoint and the compatibility readback come from the same WG device read.
+var errWindowsGrantChanged = errors.New("WG grant changed during readback")
+
 func (system *WindowsSystem) checkedWindowsReadback(ctx context.Context, requireGrant bool) (TunnelReadback, netip.AddrPort, error) {
+	for range 3 {
+		state, peer, err := system.readCurrentWindowsGrant(ctx, requireGrant)
+		if !errors.Is(err, errWindowsGrantChanged) {
+			return state, peer, err
+		}
+	}
+	return TunnelReadback{}, netip.AddrPort{}, errWindowsGrantChanged
+}
+
+func (system *WindowsSystem) readCurrentWindowsGrant(ctx context.Context, requireGrant bool) (TunnelReadback, netip.AddrPort, error) {
 	expected := system.nativeExpected()
 	if expected == nil {
 		if requireGrant {
 			return TunnelReadback{}, netip.AddrPort{}, errors.New("no trusted WG grant")
 		}
-		actual, err := system.readbackWindows(ctx, true, "")
-		return actual, netip.AddrPort{}, err
+		return TunnelReadback{}, netip.AddrPort{}, nil
 	}
-	pin, wanted, err := system.nativeDNS.readbackPlan(expected.Readback())
+	pin, wanted, err := system.nativeDNS.readbackPlan(expected.Readback().staticReadback())
+	if expected.managedPaths {
+		pin = ""
+	}
 	if err != nil {
 		return TunnelReadback{}, netip.AddrPort{}, err
 	}
-	actual, err := system.readbackWindows(ctx, false, pin)
+	system.mu.Lock()
+	if system.expected != expected {
+		system.mu.Unlock()
+		return TunnelReadback{}, netip.AddrPort{}, errWindowsGrantChanged
+	}
+	actual, iface, err := system.readbackWindows(ctx, pin, pin != "")
+	system.mu.Unlock()
 	if err != nil {
 		return actual, netip.AddrPort{}, err
 	}
-	current := system.nativeExpected()
-	if current == nil || !reflect.DeepEqual(current.Readback(), expected.Readback()) {
-		return actual, netip.AddrPort{}, errors.New("WG grant changed during readback")
-	}
 	var numeric netip.AddrPort
 	if requireGrant || pin != "" {
-		numeric, err = winNativePeerValue(actual, wanted, pin)
+		numeric, err = winNativePeerValue(actual.staticReadback(), wanted, pin)
 		if err != nil {
 			return actual, netip.AddrPort{}, err
 		}
 	}
 	if pin != "" {
-		iface, err := winNativeWGInterface()
-		if err != nil {
-			return actual, netip.AddrPort{}, err
-		}
 		system.nativeDNS.mu.Lock()
 		binding := system.nativeDNS.binding
-		valid := binding != nil && !binding.invalid && reflect.DeepEqual(iface, binding.iface) && binding.expected == readbackHash(expected.Readback())
+		valid := binding != nil && !binding.invalid && reflect.DeepEqual(iface, binding.iface) &&
+			binding.expected == readbackHash(expected.Readback().staticReadback())
 		system.nativeDNS.mu.Unlock()
 		if !valid {
 			return actual, netip.AddrPort{}, errors.New("delegated WG interface changed")
 		}
 	}
-	if actual.PublicKey != "" {
-		actual.Peer.Endpoint = expected.Peer.Endpoint
-	}
+	actual = declaredNativePeers(actual, expected)
 	return actual, numeric, nil
 }
 
 var _ nativeWGPeerReader = (*WindowsSystem)(nil)
 
-func (system *WindowsSystem) readbackWindows(ctx context.Context, normalize bool, pinned string) (TunnelReadback, error) {
-	if err := system.verifyServiceOwnership(); err != nil {
-		return TunnelReadback{}, err
+func (system *WindowsSystem) readbackWindows(ctx context.Context, pin string, needNativeInterface bool) (TunnelReadback, nativeInterface, error) {
+	if system.device == nil {
+		return TunnelReadback{}, nativeInterface{}, nil
 	}
-	client, err := wgctrl.New()
+	state, _, handshakeErr := readNativePeers(system.device, system.expected.managedPaths)
+	if handshakeErr != nil && !errors.Is(handshakeErr, errWindowsHandshake) {
+		return TunnelReadback{}, nativeInterface{}, handshakeErr
+	}
+	state, err := matchNativePeers(ctx, state, *system.expected, pin)
 	if err != nil {
-		return TunnelReadback{}, fmt.Errorf("open WireGuard control client: %w", err)
+		return TunnelReadback{}, nativeInterface{}, err
 	}
-	defer client.Close()
-	device, err := client.Device(endpointInterfaceName)
-	if errors.Is(err, os.ErrNotExist) {
-		if _, interfaceErr := net.InterfaceByName(endpointInterfaceName); interfaceErr == nil {
-			return TunnelReadback{}, errors.New("WireGuard adapter exists without a control device")
-		}
-		return TunnelReadback{}, nil
-	}
+	_, state.Routes = system.expected.effectiveRoutes()
+	state, iface, err := system.adapter.readback(state, needNativeInterface, system.expected.globalDefaults)
 	if err != nil {
-		return TunnelReadback{}, fmt.Errorf("read WireGuard device: %w", err)
+		return state, iface, err
 	}
-	if device.Name != endpointInterfaceName || len(device.Peers) != 1 || device.PublicKey == (wgtypes.Key{}) || device.Peers[0].PresharedKey != (wgtypes.Key{}) {
-		return TunnelReadback{}, errors.New("WireGuard device identity or peer count is invalid")
-	}
-	adapter, err := net.InterfaceByName(endpointInterfaceName)
-	if err != nil || adapter.Flags&net.FlagUp == 0 || adapter.MTU < 1 {
-		return TunnelReadback{}, errors.New("WireGuard adapter is not operational")
-	}
-	addresses, err := interfaceIPAddresses(adapter)
-	if err != nil {
-		return TunnelReadback{}, err
-	}
-	peer := device.Peers[0]
-	if !validVPNHandshake(peer.LastHandshakeTime, time.Now()) {
-		return TunnelReadback{}, errors.New("WireGuard handshake is missing or stale")
-	}
-	allowedIPs, err := allowedIPPrefixes(peer.AllowedIPs)
-	if err != nil || peer.Endpoint == nil || peer.PersistentKeepaliveInterval%time.Second != 0 {
-		return TunnelReadback{}, errors.New("WireGuard peer state is invalid")
-	}
-	if err := rejectWindowsForeignRoutes(adapter.Index, allowedIPs); err != nil {
-		return TunnelReadback{}, err
-	}
-	if err := verifyInterfaceRoutes(adapter.Index, allowedIPs, addresses); err != nil {
-		return TunnelReadback{}, err
-	}
-	dnsServers, err := interfaceDNSServers(uint32(adapter.Index))
-	if err != nil {
-		return TunnelReadback{}, err
-	}
-	endpoint := peer.Endpoint.String()
-	expected := system.nativeExpected()
-	if expected != nil {
-		valid := false
-		if pinned != "" {
-			valid = peer.Endpoint.String() == pinned
-		} else {
-			valid = endpointMatches(ctx, expected.Peer.Endpoint, peer.Endpoint)
-		}
-		if !valid {
-			return TunnelReadback{}, errors.New("WireGuard endpoint readback does not match desired state")
-		}
-		if normalize {
-			endpoint = expected.Peer.Endpoint
-		}
-	}
-	return TunnelReadback{PublicKey: device.PublicKey.String(), Addresses: addresses, MTU: adapter.MTU, Peer: TunnelPeer{PublicKey: peer.PublicKey.String(), Endpoint: endpoint, AllowedIPs: allowedIPs, PersistentKeepaliveSeconds: int(peer.PersistentKeepaliveInterval / time.Second)}, Routes: slices.Clone(allowedIPs), DNSServers: dnsServers}, nil
+	return state, iface, handshakeErr
+}
+
+var errWindowsHandshake = errWireGuardHandshake
+
+func parseWindowsWireGuard(raw []byte, now time.Time) (TunnelReadback, error) {
+	state, _, err := inspectNativeWireGuard(raw, now, false)
+	return state, err
 }
 
 func (system *WindowsSystem) TunnelInterface(ctx context.Context) (string, error) {
@@ -231,230 +283,46 @@ func (system *WindowsSystem) TunnelInterface(ctx context.Context) (string, error
 	if err != nil || expected == nil {
 		return "", errors.New("Windows VPN interface is not verified")
 	}
-	_, wanted, planErr := system.nativeDNS.readbackPlan(expected.Readback())
-	if planErr != nil || !reflect.DeepEqual(state, wanted) {
+	if expected.managedPaths {
+		return endpointInterfaceName, nil // The current managed peer set was already verified by Readback.
+	}
+	_, wanted, planErr := system.nativeDNS.readbackPlan(expected.Readback().staticReadback())
+	if planErr != nil || !reflect.DeepEqual(state.staticReadback(), wanted) {
 		return "", errors.New("Windows VPN interface is not verified")
 	}
 	return endpointInterfaceName, nil
 }
 
 func (system *WindowsSystem) Disable(ctx context.Context) error {
+	system.lifecycle.Lock()
+	defer system.lifecycle.Unlock()
+	if err := system.disableRunning(); err != nil {
+		return err
+	}
+	return system.stopLegacyTunnel(ctx)
+}
+
+func (system *WindowsSystem) disableRunning() error {
 	system.nativeDNS.invalidate()
-	operationCtx, cancel := context.WithTimeout(ctx, wireGuardTimeout)
-	defer cancel()
-	exists, err := tunnelServiceExists()
-	if err != nil {
-		return err
-	}
-	var uninstallErr error
-	if exists {
-		if err := system.verifyServiceOwnership(); err != nil {
-			return err
-		}
-		uninstallErr = system.run(operationCtx, "/uninstalltunnelservice", endpointInterfaceName)
-		for exists && operationCtx.Err() == nil {
-			time.Sleep(wireGuardPollPeriod)
-			exists, err = tunnelServiceExists()
-			if err != nil {
-				break
-			}
-		}
-	}
-	if exists && err == nil {
-		err = errors.New("WireGuard tunnel service did not stop before the deadline")
-	}
-	removeErr := os.Remove(system.configPath)
-	if errors.Is(removeErr, os.ErrNotExist) {
-		removeErr = nil
-	}
-	if !exists && err == nil {
-		system.nativeExpectedMu.Lock()
+	system.mu.Lock()
+	defer system.mu.Unlock()
+	return system.closeDevice()
+}
+
+func (system *WindowsSystem) closeDevice() error {
+	if system.device != nil {
+		system.device.Close()
+		system.device = nil
 		system.expected = nil
-		system.nativeExpectedMu.Unlock()
 	}
-	return errors.Join(uninstallErr, err, removeErr)
-}
-
-func (system *WindowsSystem) run(ctx context.Context, arguments ...string) error {
-	command := exec.CommandContext(ctx, system.executable, arguments...)
-	command.Stdout, command.Stderr = io.Discard, io.Discard
-	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	if err := command.Run(); err != nil {
-		return fmt.Errorf("WireGuard command failed: %w", err)
+	if system.adapter.guid == emptyWindowsGUID {
+		return nil
 	}
+	if err := waitWindowsAdapterGone(system.adapter.guid); err != nil {
+		return err
+	}
+	system.adapter = windowsAdapter{}
 	return nil
-}
-
-func (system *WindowsSystem) writeConfig(plain []byte) error {
-	protected, err := protectSecret(plain, endpointInterfaceName)
-	if err != nil {
-		return fmt.Errorf("protect WireGuard tunnel config: %w", err)
-	}
-	directory := filepath.Dir(system.configPath)
-	temporary, err := os.CreateTemp(directory, ".soha0-*.dpapi")
-	if err != nil {
-		return fmt.Errorf("create temporary WireGuard config: %w", err)
-	}
-	temporaryPath := temporary.Name()
-	remove := true
-	defer func() {
-		_ = temporary.Close()
-		if remove {
-			_ = os.Remove(temporaryPath)
-		}
-	}()
-	if err := temporary.Chmod(0o600); err != nil {
-		return err
-	}
-	if _, err := temporary.Write(protected); err != nil {
-		return err
-	}
-	if err := temporary.Sync(); err != nil {
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	if err := os.Remove(system.configPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := os.Rename(temporaryPath, system.configPath); err != nil {
-		return err
-	}
-	remove = false
-	return nil
-}
-
-func (system *WindowsSystem) failClosed() {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = system.Disable(cleanupCtx)
-}
-
-func tunnelServiceExists() (bool, error) {
-	manager, err := mgr.Connect()
-	if err != nil {
-		return false, fmt.Errorf("connect Windows service manager: %w", err)
-	}
-	defer manager.Disconnect()
-	service, err := manager.OpenService(tunnelServiceName)
-	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("open WireGuard tunnel service: %w", err)
-	}
-	_ = service.Close()
-	return true, nil
-}
-
-func rejectWindowsRouteConflicts(plan TunnelPlan) error {
-	prefixes := make([]netip.Prefix, 0, len(plan.Addresses)+len(plan.Routes))
-	for _, raw := range append(slices.Clone(plan.Addresses), plan.Routes...) {
-		prefixes = append(prefixes, netip.MustParsePrefix(raw))
-	}
-	table, err := windowsRouteTable()
-	if err != nil {
-		return err
-	}
-	for _, route := range table {
-		if route.Bits() == 0 {
-			continue
-		}
-		for _, planned := range prefixes {
-			if route.Contains(planned.Addr()) || planned.Contains(route.Addr()) {
-				return fmt.Errorf("route %s conflicts with the requested Soha tunnel", route)
-			}
-		}
-	}
-	return nil
-}
-
-func windowsRouteTable() ([]netip.Prefix, error) {
-	var table *windows.MibIpForwardTable2
-	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &table); err != nil {
-		return nil, fmt.Errorf("read Windows IP route table: %w", err)
-	}
-	if table == nil {
-		return nil, nil
-	}
-	defer windows.FreeMibTable(unsafe.Pointer(table))
-	routes := make([]netip.Prefix, 0, table.NumEntries)
-	for _, row := range table.Rows() {
-		if prefix, ok := rowIPPrefix(row); ok {
-			routes = append(routes, prefix)
-		}
-	}
-	return routes, nil
-}
-
-func rowIPPrefix(row windows.MibIpForwardRow2) (netip.Prefix, bool) {
-	var address netip.Addr
-	switch row.DestinationPrefix.Prefix.Family {
-	case windows.AF_INET:
-		raw := (*windows.RawSockaddrInet4)(unsafe.Pointer(&row.DestinationPrefix.Prefix))
-		address = netip.AddrFrom4(raw.Addr)
-	case windows.AF_INET6:
-		raw := (*windows.RawSockaddrInet6)(unsafe.Pointer(&row.DestinationPrefix.Prefix))
-		address = netip.AddrFrom16(raw.Addr)
-	default:
-		return netip.Prefix{}, false
-	}
-	bits := int(row.DestinationPrefix.PrefixLength)
-	if bits > address.BitLen() || address.Is4In6() || (bits > 0 && !address.IsGlobalUnicast()) {
-		return netip.Prefix{}, false
-	}
-	return netip.PrefixFrom(address, bits).Masked(), true
-}
-
-func verifyInterfaceRoutes(interfaceIndex int, expected, allowedExtras []string) error {
-	var table *windows.MibIpForwardTable2
-	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &table); err != nil {
-		return fmt.Errorf("read WireGuard routes: %w", err)
-	}
-	if table == nil {
-		return errors.New("WireGuard route table is empty")
-	}
-	defer windows.FreeMibTable(unsafe.Pointer(table))
-	actual := []netip.Prefix{}
-	for _, row := range table.Rows() {
-		if int(row.InterfaceIndex) != interfaceIndex {
-			continue
-		}
-		if prefix, ok := rowIPPrefix(row); ok {
-			actual = append(actual, prefix)
-		}
-	}
-	return verifyRouteSet(actual, expected, allowedExtras)
-}
-
-func interfaceDNSServers(interfaceIndex uint32) ([]string, error) {
-	size := uint32(15_000)
-	for {
-		buffer := make([]byte, size)
-		addresses := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buffer[0]))
-		err := windows.GetAdaptersAddresses(uint32(windows.AF_UNSPEC), windows.GAA_FLAG_SKIP_ANYCAST|windows.GAA_FLAG_SKIP_MULTICAST, 0, addresses, &size)
-		if errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("read WireGuard DNS servers: %w", err)
-		}
-		for adapter := addresses; adapter != nil; adapter = adapter.Next {
-			if adapter.IfIndex != interfaceIndex && adapter.Ipv6IfIndex != interfaceIndex {
-				continue
-			}
-			servers := []string{}
-			for dns := adapter.FirstDnsServerAddress; dns != nil; dns = dns.Next {
-				if address, ok := netip.AddrFromSlice(dns.Address.IP()); ok && (address.Unmap().IsGlobalUnicast() || address.Unmap().IsLoopback()) {
-					servers = append(servers, address.Unmap().String())
-				}
-			}
-			slices.Sort(servers)
-			return slices.Compact(servers), nil
-		}
-		return nil, errors.New("WireGuard adapter was not found while reading DNS")
-	}
 }
 
 func (system *WindowsSystem) CheckVPNHealth(ctx context.Context) error {
@@ -462,57 +330,77 @@ func (system *WindowsSystem) CheckVPNHealth(ctx context.Context) error {
 	return err
 }
 
-func rejectWindowsForeignRoutes(ownedIndex int, routes []string) error {
-	var table *windows.MibIpForwardTable2
-	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &table); err != nil {
+func (system *WindowsSystem) SetPathPeer(ctx context.Context, key string, peer *TunnelPeer) error {
+	system.mu.Lock()
+	defer system.mu.Unlock()
+	if system.device == nil || system.expected == nil || !system.expected.managedPaths {
+		return errors.New("the Windows WireGuard path device is unavailable")
+	}
+	var endpoint netip.AddrPort
+	if peer != nil {
+		var err error
+		endpoint, err = resolveTunnelEndpoint(ctx, *system.expected, peer.Endpoint)
+		if err != nil {
+			return err
+		}
+	}
+	updated := *system.expected
+	if err := replaceNativePathPeer(system.device, &updated, key, peer, endpoint); err != nil {
 		return err
 	}
-	if table == nil {
-		return errors.New("route table unavailable")
-	}
-	defer windows.FreeMibTable(unsafe.Pointer(table))
-	for _, row := range table.Rows() {
-		if int(row.InterfaceIndex) == ownedIndex {
-			continue
-		}
-		prefix, ok := rowIPPrefix(row)
-		if !ok || prefix.Bits() == 0 {
-			continue
-		}
-		for _, raw := range routes {
-			wanted := netip.MustParsePrefix(raw)
-			if prefix.Overlaps(wanted) {
-				return errors.New("another interface now overlaps the Soha tunnel")
-			}
-		}
-	}
+	system.expected = &updated
 	return nil
 }
 
-func (system *WindowsSystem) verifyServiceOwnership() error {
-	manager, err := mgr.Connect()
-	if err != nil {
-		return fmt.Errorf("open service manager: %w", err)
+func (system *WindowsSystem) PathHandshake(ctx context.Context, key, endpoint string) (time.Time, error) {
+	system.mu.Lock()
+	defer system.mu.Unlock()
+	if system.device == nil {
+		return time.Time{}, errors.New("WireGuard path device unavailable")
 	}
-	defer manager.Disconnect()
-	service, err := manager.OpenService(tunnelServiceName)
-	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-		return nil
+	return nativePathHandshake(ctx, system.device, key, endpoint)
+}
+
+func (system *WindowsSystem) SetDynamicVPNRoutes(ctx context.Context, routes []dynamicVPNRoute) error {
+	system.mu.Lock()
+	defer system.mu.Unlock()
+	if system.device == nil || system.expected == nil {
+		return errors.New("the Windows dynamic VPN device is unavailable")
 	}
-	if err != nil {
-		return err
+	updated := *system.expected
+	err := setNativeDynamicRoutes(ctx, system.device, &updated, routes, func(ctx context.Context, prefix netip.Prefix, add bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		op := "DeleteIpForwardEntry2"
+		if add {
+			routes, err := windowsRouteTable()
+			if err != nil {
+				return err
+			}
+			if slices.Contains(routes, prefix) {
+				return errors.New("dynamic VPN host route conflicts with an existing route")
+			}
+			op = "CreateIpForwardEntry2"
+		}
+		row := windows.MibIpForwardRow2{InterfaceLuid: uint64(system.adapter.luid), Protocol: 3, ValidLifetime: ^uint32(0), PreferredLifetime: ^uint32(0)}
+		row.DestinationPrefix.Prefix = winNativeSockaddr(prefix.Addr())
+		row.DestinationPrefix.PrefixLength = uint8(prefix.Bits())
+		nextHop := netip.IPv6Unspecified()
+		if prefix.Addr().Is4() {
+			nextHop = netip.IPv4Unspecified()
+		}
+		row.NextHop = winNativeSockaddr(nextHop)
+		return winNativeStatus(op, uintptr(unsafe.Pointer(&row)))
+	})
+	if err == nil {
+		system.expected = &updated
 	}
-	defer service.Close()
-	config, err := service.Config()
-	if err != nil {
-		return err
-	}
-	args, err := windows.DecomposeCommandLine(config.BinaryPathName)
-	if err != nil || len(args) != 3 || !strings.EqualFold(filepath.Clean(args[0]), filepath.Clean(system.executable)) || args[1] != "/tunnelservice" || !strings.EqualFold(filepath.Clean(args[2]), filepath.Clean(system.configPath)) {
-		return errors.New("the existing WireGuard service is not owned by this Soha installation")
-	}
-	if err := regularFile(system.configPath); err != nil {
-		return errors.New("owned WireGuard service configuration is missing")
-	}
-	return secureStateDirectory(filepath.Dir(system.configPath))
+	return err
+}
+
+func (s *WindowsSystem) PathListenPort() (uint16, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return nativePathListenPort(s.device)
 }

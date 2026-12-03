@@ -82,7 +82,7 @@ jobs:
           docker image inspect soha-app-server:ci --format '{{.Id}}'
 
   desktop:
-    name: Desktop (${{ matrix.platform }})
+    name: Desktop (${{ matrix.platform }}${{ matrix.arch == 'arm64' && ' arm64' || '' }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -100,11 +100,24 @@ jobs:
           - platform: windows
             os: windows-latest
             race: false
-            package_command: wails3 task windows:create:nsis:installer INSTALL_SCOPE=machine
+            arch: amd64
+            package_command: wails3 task windows:create:nsis:installer ARCH=amd64 INSTALL_SCOPE=machine
             artifact_path: |
               bin/soha-app.exe
               bin/soha-app-service.exe
               bin/*-installer.exe
+              bin/*-installer.msi
+              bin/SHA256SUMS-windows.txt
+          - platform: windows
+            os: windows-latest
+            race: false
+            arch: arm64
+            package_command: wails3 task windows:create:nsis:installer ARCH=arm64 INSTALL_SCOPE=machine
+            artifact_path: |
+              bin/soha-app.exe
+              bin/soha-app-service.exe
+              bin/*-installer.exe
+              bin/*-installer.msi
               bin/SHA256SUMS-windows.txt
           - platform: macos
             os: macos-latest
@@ -137,11 +150,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes libgtk-4-dev libwebkitgtk-6.0-dev xvfb dbus-x11
-      - name: Install NSIS
+      - name: Install Windows packagers
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install nsis --no-progress --yes
+          $wixTools = Join-Path $env:RUNNER_TEMP 'soha-wix'
+          dotnet tool install wix --tool-path $wixTools --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install WiX 5.0.2' }
+          $wixTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          'DOTNET_ROLL_FORWARD=Major' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "${env:ProgramFiles(x86)}\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Scan repository secrets
         if: runner.os == 'Linux'
@@ -200,18 +218,30 @@ jobs:
         if: runner.os == 'Linux'
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
       - name: Test host
+        if: matrix.arch != 'arm64'
         run: go test ./...
       - name: Race test host
         if: matrix.race
         run: go test -race ./...
       - name: Vet host
+        if: matrix.arch != 'arm64'
         run: go vet ./...
       - name: Install Wails
         run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0-beta.16
       - name: Build desktop artifact
+        if: runner.os != 'Windows'
         run: wails3 build
       - name: Package desktop artifact
         run: ${{ matrix.package_command }}
+      - name: Package Windows MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GO_BUILD_ARCH: ${{ matrix.arch }}
+        run: |
+          $version = (Get-Content -Raw build/windows/info.json | ConvertFrom-Json).fixed.file_version
+          python build/windows/package_nsis.py package-msi $env:GO_BUILD_ARCH --version "${version}-test.0" --signing-status NotSigned
+          if ($LASTEXITCODE -ne 0) { throw 'MSI packaging failed' }
       - name: Validate Linux engineering artifact
         if: runner.os == 'Linux'
         shell: bash
@@ -290,7 +320,11 @@ jobs:
             }
           }
 
-          $checksums = foreach ($artifact in @($binary, $serviceBinary) + $installers) {
+          $msi = Get-Item -LiteralPath 'bin/soha-app-${{ matrix.arch }}-installer.msi'
+          if ($msi.Length -lt 512 -or (Get-AuthenticodeSignature -LiteralPath $msi.FullName).Status -ne 'NotSigned') {
+            throw 'MSI engineering artifact is missing or unexpectedly signed'
+          }
+          $checksums = foreach ($artifact in @($binary, $serviceBinary, $msi) + $installers) {
             $relativePath = [System.IO.Path]::GetRelativePath((Get-Location).Path, $artifact.FullName).Replace([System.IO.Path]::DirectorySeparatorChar, [char]'/')
             [PSCustomObject]@{ Path = $artifact.FullName; RelativePath = $relativePath; Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $artifact.FullName).Hash.ToLowerInvariant() }
           }
@@ -301,23 +335,80 @@ jobs:
             }
           }
 
-          $installDirectory = Join-Path $env:ProgramFiles 'OpenSoha\Soha'
-          $installedBinary = Join-Path $installDirectory 'soha-app.exe'
-          $installedServiceBinary = Join-Path $installDirectory 'soha-app-service.exe'
-          $uninstaller = Join-Path $installDirectory 'uninstall.exe'
+          python build/windows/package_nsis.py verify '${{ matrix.arch }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Windows component verification failed' }
+          $wintun = "bin/windows-components-${{ matrix.arch }}/wintun.dll"
+          Move-Item -LiteralPath $wintun -Destination "$wintun.missing"
+          try {
+            python build/windows/package_nsis.py verify '${{ matrix.arch }}'
+            if ($LASTEXITCODE -eq 0) { throw 'Windows package guard accepted a missing component' }
+            Set-Content -LiteralPath $wintun -Value 'modified contents'
+            python build/windows/package_nsis.py verify '${{ matrix.arch }}'
+            if ($LASTEXITCODE -eq 0) { throw 'Windows package guard accepted a corrupt component' }
+          } finally {
+            Remove-Item -LiteralPath $wintun -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath "$wintun.missing" -Destination $wintun
+          }
+
+          # The hosted runner is amd64; ARM64 gets PE, hash, and package checks.
+          if ('${{ matrix.arch }}' -ne 'amd64') { return }
+          $installRoot = Join-Path $env:ProgramFiles 'OpenSoha\Soha'
+          $uninstaller = Join-Path $installRoot 'uninstall.exe'
           $rendererLog = Join-Path $env:LOCALAPPDATA 'OpenSoha\Soha\logs\soha.log'
           $appProcess = $null
           try {
-            $install = Start-Process -FilePath $installers[0].FullName -ArgumentList '/S' -Wait -PassThru
+            $installerErrors = Join-Path $env:RUNNER_TEMP 'soha-nsis-install-stderr.txt'
+            $install = Start-Process -FilePath $installers[0].FullName -ArgumentList '/S /SERVER=https://soha-ci.example.invalid' -RedirectStandardError $installerErrors -Wait -PassThru
             if ($install.ExitCode -ne 0) {
+              Get-Content -Encoding Unicode -LiteralPath $installerErrors | ForEach-Object { Write-Host "NSIS: $_" }
               throw "NSIS installer exited with $($install.ExitCode)"
             }
+            $installDirectory = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenSohaSoha').InstallLocation
+            $installedBinary = Join-Path $installDirectory 'soha-app.exe'
+            $installedServiceBinary = Join-Path $installDirectory 'soha-app-service.exe'
             if (-not (Test-Path -LiteralPath $installedBinary) -or -not (Test-Path -LiteralPath $installedServiceBinary) -or -not (Test-Path -LiteralPath $uninstaller)) {
               throw 'Machine install did not create the expected application, network service, and uninstaller'
             }
             $registeredService = Get-CimInstance Win32_Service -Filter "Name='SohaNetworkService'"
-            if ($null -eq $registeredService -or $registeredService.StartMode -ne 'Manual' -or $registeredService.State -ne 'Stopped') {
-              throw 'Unconfigured Soha Network Service was not registered in a fail-closed stopped state'
+            $delayed = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\SohaNetworkService').DelayedAutostart
+            if ($null -eq $registeredService -or $registeredService.StartMode -ne 'Auto' -or $registeredService.State -ne 'Running' -or $delayed -ne 1) {
+              throw 'Soha Network Service is not running with delayed automatic startup'
+            }
+            $status = & $installedServiceBinary install-check
+            if ($LASTEXITCODE -ne 0 -or ($status | ConvertFrom-Json).state -ne 'awaiting_enrollment') {
+              throw 'Bootstrap readiness and denial of network operations were not verified'
+            }
+            if ((Get-Content -Raw -LiteralPath (Join-Path $installDirectory 'app-server-url.txt')).Trim() -cne 'https://soha-ci.example.invalid') {
+              throw 'Machine server preset was not installed'
+            }
+            foreach ($relative in @('wintun.dll', 'mihomo/mihomo.exe', 'network-components.json', 'third-party/NOTICE.txt', 'third-party/Wintun-LICENSE.txt', 'third-party/mihomo-LICENSE.txt', 'third-party/mihomo-source.tar.gz')) {
+              $expected = (Get-FileHash -LiteralPath (Join-Path 'bin/windows-components-amd64' $relative)).Hash
+              if ((Get-FileHash -LiteralPath (Join-Path $installDirectory $relative)).Hash -cne $expected) {
+                throw "Installed component differs from the verified payload $relative"
+              }
+            }
+
+            # Reinstall exercises the switch from a running service and preset retention.
+            $upgrade = Start-Process -FilePath $installers[0].FullName -ArgumentList '/S' -Wait -PassThru
+            if ($upgrade.ExitCode -ne 0) { throw "NSIS upgrade exited with $($upgrade.ExitCode)" }
+            $previousInstallDirectory = $installDirectory
+            $installDirectory = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenSohaSoha').InstallLocation
+            if ($previousInstallDirectory -eq $installDirectory -or -not (Test-Path -LiteralPath $previousInstallDirectory)) {
+              throw 'Upgrade did not keep the previous payload available'
+            }
+            $installedBinary = Join-Path $installDirectory 'soha-app.exe'
+            $installedServiceBinary = Join-Path $installDirectory 'soha-app-service.exe'
+            $updatedService = Get-CimInstance Win32_Service -Filter "Name='SohaNetworkService'"
+            $quotedServicePath = '"' + $installedServiceBinary + '"'
+            if ($null -eq $updatedService -or $updatedService.PathName -ne $quotedServicePath) {
+              throw 'Upgrade did not register the new quoted Soha Network Service executable path'
+            }
+            $status = & $installedServiceBinary install-check
+            if ($LASTEXITCODE -ne 0 -or ($status | ConvertFrom-Json).state -ne 'awaiting_enrollment') {
+              throw 'Upgraded service did not reach bootstrap readiness'
+            }
+            if ((Get-Content -Raw -LiteralPath (Join-Path $installDirectory 'app-server-url.txt')).Trim() -cne 'https://soha-ci.example.invalid') {
+              throw 'Upgrade did not retain the machine server preset'
             }
 
             Remove-Item -LiteralPath $rendererLog -Force -ErrorAction SilentlyContinue
@@ -357,7 +448,7 @@ jobs:
             Stop-Process -Id $appProcess.Id -Force
             $appProcess.WaitForExit()
             $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
-            if ($uninstall.ExitCode -ne 0 -or (Test-Path -LiteralPath $installedBinary)) {
+            if ($uninstall.ExitCode -ne 0 -or (Test-Path -LiteralPath $installedBinary) -or (Test-Path -LiteralPath $previousInstallDirectory)) {
               throw "NSIS uninstaller failed with exit code $($uninstall.ExitCode)"
             }
             if ($null -ne (Get-CimInstance Win32_Service -Filter "Name='SohaNetworkService'" -ErrorAction SilentlyContinue)) {
@@ -378,6 +469,10 @@ jobs:
               }
             }
           }
+      - name: Smoke test Windows MSI install, upgrade, and uninstall
+        if: runner.os == 'Windows' && matrix.arch == 'amd64'
+        shell: pwsh
+        run: ./build/windows/test_msi.ps1
       - name: Validate macOS engineering artifact
         if: runner.os == 'macOS'
         shell: bash
@@ -435,6 +530,10 @@ jobs:
           test -x "${mounted_app}/Contents/MacOS/soha-app"
           plutil -lint "${mounted_app}/Contents/Info.plist"
           codesign --verify --deep --strict "${mounted_app}"
+          managed_daemon="${mounted_app}/Contents/Library/LaunchDaemons/com.opensoha.network-service.managed.plist"
+          plutil -lint "${managed_daemon}"
+          test "$(plutil -extract BundleProgram raw "${managed_daemon}")" = 'Contents/Library/Helpers/soha-app-service'
+          test -x "${mounted_app}/Contents/Library/Helpers/soha-app-service"
 
           app_binary="${mounted_app}/Contents/MacOS/soha-app"
           app_log="${HOME}/Library/Caches/OpenSoha/Soha/logs/soha.log"
@@ -509,7 +608,7 @@ jobs:
       - name: Upload unsigned engineering artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: soha-app-${{ matrix.platform }}-unsigned
+          name: soha-app-${{ matrix.platform }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}-unsigned
           path: ${{ matrix.artifact_path }}
           if-no-files-found: error
           retention-days: 7

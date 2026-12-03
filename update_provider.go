@@ -6,7 +6,6 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,14 +24,15 @@ import (
 )
 
 const (
-	maxUpdateManifestSize       = 1 << 20
-	maxUpdateSignatureSize      = 4 << 10
-	maxUpdateAssetSize          = 128 << 20
-	updateMetadataInstallMode   = "installMode"
-	updateMetadataDownloadMode  = "downloadMode"
-	updateMetadataReleaseURL    = "releaseURL"
-	updateMetadataCandidate     = "sohaUpdateCandidate"
-	productionUpdateManifestURL = "https://github.com/opensoha/soha-app/releases/latest/download/update-manifest-v1.json"
+	maxUpdateManifestSize         = 1 << 20
+	maxUpdateSignatureSize        = 4 << 10
+	maxUpdateAssetSize            = 128 << 20
+	updateMetadataInstallMode     = "installMode"
+	updateMetadataDownloadMode    = "downloadMode"
+	updateMetadataReleaseURL      = "releaseURL"
+	updateMetadataInstallerFormat = "installerFormat"
+	updateMetadataCandidate       = "sohaUpdateCandidate"
+	productionUpdateManifestURL   = "https://github.com/opensoha/soha-app/releases/latest/download/update-manifest-v1.json"
 )
 
 type updateBuildMode string
@@ -44,19 +44,21 @@ const (
 )
 
 type signedManifestProviderConfig struct {
-	Mode           updateBuildMode
-	ManifestURL    string
-	PublicKey      ed25519.PublicKey
-	HTTPClient     *http.Client
-	ExecutablePath string
+	Mode                   updateBuildMode
+	ManifestURL            string
+	PublicKey              ed25519.PublicKey
+	HTTPClient             *http.Client
+	ExecutablePath         string
+	WindowsInstallerFormat string
 }
 
 type signedManifestProvider struct {
-	mode           updateBuildMode
-	manifestURL    *url.URL
-	publicKey      ed25519.PublicKey
-	client         *http.Client
-	executablePath string
+	mode                   updateBuildMode
+	manifestURL            *url.URL
+	publicKey              ed25519.PublicKey
+	client                 *http.Client
+	executablePath         string
+	windowsInstallerFormat string
 }
 
 type updateManifest struct {
@@ -117,11 +119,12 @@ func newSignedManifestProvider(config signedManifestProviderConfig) (*signedMani
 		client = newUpdateHTTPClient()
 	}
 	return &signedManifestProvider{
-		mode:           config.Mode,
-		manifestURL:    manifestURL,
-		publicKey:      append(ed25519.PublicKey(nil), config.PublicKey...),
-		client:         client,
-		executablePath: config.ExecutablePath,
+		mode:                   config.Mode,
+		manifestURL:            manifestURL,
+		publicKey:              append(ed25519.PublicKey(nil), config.PublicKey...),
+		client:                 client,
+		executablePath:         config.ExecutablePath,
+		windowsInstallerFormat: config.WindowsInstallerFormat,
 	}, nil
 }
 
@@ -131,19 +134,9 @@ func (provider *signedManifestProvider) Name() string {
 
 func (provider *signedManifestProvider) Check(ctx context.Context, request updater.CheckRequest) (release *updater.Release, resultErr error) {
 	defer sanitizeUpdateProviderError("update check failed", &resultErr)
-	manifestBytes, err := provider.fetch(ctx, provider.manifestURL, maxUpdateManifestSize)
+	manifestBytes, err := provider.fetchSignedManifest(ctx, provider.manifestURL)
 	if err != nil {
-		return nil, fmt.Errorf("download update manifest: %w", err)
-	}
-	signatureURL := *provider.manifestURL
-	signatureURL.Path += ".sig"
-	signatureBytes, err := provider.fetch(ctx, &signatureURL, maxUpdateSignatureSize)
-	if err != nil {
-		return nil, fmt.Errorf("download update manifest signature: %w", err)
-	}
-	signature, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(signatureBytes)))
-	if err != nil || len(signature) != ed25519.SignatureSize || !ed25519.Verify(provider.publicKey, manifestBytes, signature) {
-		return nil, errors.New("update manifest signature is invalid")
+		return nil, err
 	}
 
 	manifest, err := decodeUpdateManifest(manifestBytes)
@@ -155,6 +148,12 @@ func (provider *signedManifestProvider) Check(ctx context.Context, request updat
 	}
 	if semver.Compare("v"+manifest.Version, "v"+strings.TrimPrefix(request.CurrentVersion, "v")) == 0 {
 		return nil, nil
+	}
+	if request.Platform == "windows" && provider.windowsInstallerFormat != "" {
+		installer, err := provider.checkWindowsInstaller(ctx, request, manifest)
+		if installer != nil || err != nil {
+			return installer, err
+		}
 	}
 	target, ok := manifest.Targets[request.Platform+"-"+request.Arch]
 	if !ok {
@@ -314,7 +313,7 @@ func (provider *signedManifestProvider) fetch(ctx context.Context, target *url.U
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected HTTP status %d", response.StatusCode)
+		return nil, updateHTTPStatusError(response.StatusCode)
 	}
 	if response.ContentLength > limit {
 		return nil, errors.New("update response exceeds size limit")
@@ -379,7 +378,7 @@ func (provider *signedManifestProvider) validateManifest(manifest *updateManifes
 		return errors.New("update manifest publication time is invalid")
 	}
 	switch request.Platform + "-" + request.Arch {
-	case "windows-amd64", "darwin-arm64", "linux-amd64":
+	case "windows-amd64", "windows-arm64", "darwin-arm64", "linux-amd64":
 	default:
 		return errors.New("update target is invalid")
 	}

@@ -12,15 +12,19 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/opensoha/soha-app/internal/authenticode"
 	"golang.org/x/sys/windows"
 )
 
 func NewUIProcessPresence(config Config) (*UIProcessPresence, error) {
+	if config.managedCredentials != nil {
+		return config.managedUIPresence()
+	}
 	if config.UIExecutable == "" && config.UICodeIdentity == "" {
 		return nil, nil
 	}
-	if !validReadbackHash(config.UICodeIdentity) || !validSID(config.AllowedUserSID) {
-		return nil, errors.New("Windows UI presence requires a pinned SHA256 and desktop SID")
+	if !validWindowsUICodeIdentity(config.UICodeIdentity) || !validSID(config.AllowedUserSID) {
+		return nil, errors.New("the Windows UI presence requires a trusted publisher or SHA256 identity and desktop SID")
 	}
 	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, windows.KF_FLAG_DEFAULT)
 	if err != nil {
@@ -51,9 +55,20 @@ func NewUIProcessPresence(config Config) (*UIProcessPresence, error) {
 	if err != nil || !identity.Mode().IsRegular() || identity.Size() > 512<<20 {
 		return nil, errors.New("trusted UI is not a bounded regular executable")
 	}
-	digest := sha256.New()
-	if _, err := io.Copy(digest, io.LimitReader(file, (512<<20)+1)); err != nil || fmt.Sprintf("sha256:%x", digest.Sum(nil)) != config.UICodeIdentity {
-		return nil, errors.New("UI binary does not match its administrator-pinned hash")
+	if strings.HasPrefix(config.UICodeIdentity, "publisher:") {
+		signer, err := authenticode.Signer(executable)
+		if err != nil || fmt.Sprintf("publisher:%x", signer.KeySHA256) != config.UICodeIdentity {
+			return nil, errors.New("UI binary does not match its administrator-pinned publisher")
+		}
+	} else {
+		digest := sha256.New()
+		if _, err := io.Copy(digest, io.LimitReader(file, (512<<20)+1)); err != nil || fmt.Sprintf("sha256:%x", digest.Sum(nil)) != config.UICodeIdentity {
+			return nil, errors.New("UI binary does not match its administrator-pinned hash")
+		}
+	}
+	verified, err := os.Stat(executable)
+	if err != nil || !os.SameFile(identity, verified) || verified.Size() != identity.Size() || !verified.ModTime().Equal(identity.ModTime()) {
+		return nil, errors.New("UI binary changed during code identity verification")
 	}
 	return &UIProcessPresence{verify: func(connection net.Conn) error {
 		pipe, ok := connection.(interface{ Fd() uintptr })
@@ -93,4 +108,11 @@ func NewUIProcessPresence(config Config) (*UIProcessPresence, error) {
 		}
 		return nil
 	}}, nil
+}
+
+func validWindowsUICodeIdentity(identity string) bool {
+	if key, ok := strings.CutPrefix(identity, "publisher:"); ok {
+		return validReadbackHash("sha256:" + key)
+	}
+	return validReadbackHash(identity)
 }

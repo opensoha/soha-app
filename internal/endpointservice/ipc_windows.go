@@ -18,6 +18,14 @@ func ListenIPC(allowedUserSID string) (net.Listener, error) {
 		return nil, errors.New("allowed Windows user SID is invalid")
 	}
 	securityDescriptor := fmt.Sprintf("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;%s)", allowedUserSID)
+	return listenWindowsIPC(securityDescriptor)
+}
+
+func ListenBootstrapIPC() (net.Listener, error) {
+	return listenWindowsIPC("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)")
+}
+
+func listenWindowsIPC(securityDescriptor string) (net.Listener, error) {
 	return winio.ListenPipe(PipeName, &winio.PipeConfig{SecurityDescriptor: securityDescriptor, MessageMode: true, InputBufferSize: maxIPCMessageBytes, OutputBufferSize: maxIPCMessageBytes})
 }
 

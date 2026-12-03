@@ -207,8 +207,20 @@ export interface AppInfo {
 
 export interface HostState {
   serverUrl: string
-  configurationSource: 'default' | 'saved' | 'environment' | 'runtime'
+  configurationSource:
+    | 'default'
+    | 'saved'
+    | 'environment'
+    | 'runtime'
+    | 'preset'
+    | 'hosted'
   managedByEnvironment: boolean
+  hostedAllocation?: {
+    status: 'resolved' | 'unassigned' | 'failed' | 'unavailable' | 'disabled'
+    code?: string
+    retryable?: boolean
+    alias?: string
+  }
   app: AppInfo
 }
 
@@ -350,7 +362,7 @@ export interface NetworkServiceStatus {
   connectedAt?: string
   tunnelIP?: string
 
-  state: 'disconnected' | 'connecting' | 'connected' | 'degraded'
+  state: 'disconnected' | 'connecting' | 'connected' | 'degraded' | 'awaiting_enrollment'
   runtimeId: string
   deviceId: string
   siteId?: string
@@ -394,6 +406,7 @@ export interface UpdateStatus {
   downloadMode?: 'delta' | 'full'
   lastCheckedAt?: string
   releaseURL?: string
+  installerFormat?: 'exe' | 'msi'
   errorCode?: string
 }
 
@@ -482,6 +495,51 @@ export interface LocalProxyInterceptionStatus {
   observedAt: string;
   capabilities: { systemProxy: boolean; tun: boolean; reasonCode?: string };
   impact: { systemProxyScope?: string; networkService?: string; ipv4: boolean; ipv6: boolean; dns: boolean };
+}
+
+export type NetworkDoctorStatus = "ok" | "warning" | "error";
+
+export interface NetworkDoctorCheck {
+  id: "nic" | "dns" | "wintun_runtime" | "certificates" | "gateway" | "coexistence" | string;
+  title: string;
+  status: NetworkDoctorStatus;
+  code: string;
+  summary: string;
+  remediation?: string;
+  latencyMs?: number;
+  details?: Record<string, unknown>;
+}
+
+export interface NetworkDoctorReport {
+  checkedAt: string;
+  overallStatus: NetworkDoctorStatus;
+  platform: string;
+  arch: string;
+  appVersion: string;
+  serverUrl: string;
+  hostedAlias?: string;
+  checks: NetworkDoctorCheck[];
+}
+
+export interface NetworkDoctorHealStep {
+  step: "reset_local_interception" | "flush_dns_cache" | "recover_vpn_proxy_session" | "reverify_connectivity" | string;
+  status: "completed" | "skipped" | "failed" | string;
+  summary: string;
+  durationMs: number;
+}
+
+export interface NetworkDoctorHealReport {
+  healedAt: string;
+  overallStatus: NetworkDoctorStatus;
+  steps: NetworkDoctorHealStep[];
+  postCheck: NetworkDoctorReport;
+}
+
+export interface NetworkDoctorExportResult {
+  exportedAt: string;
+  filePath: string;
+  fileName: string;
+  bundle: Record<string, unknown>;
 }
 
 export type HostedAppKind = 'static' | 'dynamic'

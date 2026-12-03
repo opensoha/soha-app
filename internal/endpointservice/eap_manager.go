@@ -130,7 +130,7 @@ func NewAdmissionManager(directory, deviceID string, control EAPControl, system 
 	if !filepath.IsAbs(directory) || !identifierPattern.MatchString(deviceID) || control == nil || system == nil {
 		return nil, errors.New("EAP manager dependencies are invalid")
 	}
-	manager := &AdmissionManager{control: control, system: system, path: filepath.Join(directory, "eap-state.json"), state: eapState{Version: 1, DeviceID: deviceID}, now: time.Now}
+	manager := &AdmissionManager{control: control, system: system, path: filepath.Join(directory, eapStateFilename), state: eapState{Version: 1, DeviceID: deviceID}, now: time.Now}
 	raw, err := readFileBounded(manager.path, 256<<10, true)
 	if errors.Is(err, os.ErrNotExist) {
 		manager.savedState, _ = json.Marshal(manager.state)
@@ -139,34 +139,43 @@ func NewAdmissionManager(directory, deviceID string, control EAPControl, system 
 	if err != nil {
 		return nil, err
 	}
-	if err := decodeStrict(raw, &manager.state); err != nil || manager.state.Version != 1 || manager.state.DeviceID != deviceID || manager.state.Epoch < 0 || len(manager.state.Selections) > 8 || len(manager.state.Cleanup) > 16 {
-		return nil, errors.New("stored EAP state is invalid")
+	if err := manager.loadState(raw, deviceID); err != nil {
+		return nil, err
+	}
+	return manager, nil
+}
+
+const eapStateFilename = "eap-state.json"
+
+func (manager *AdmissionManager) loadState(raw []byte, deviceID string) error {
+	if err := decodeStrict(raw, &manager.state); err != nil || manager.state.Version != 1 || !identifierPattern.MatchString(manager.state.DeviceID) || deviceID != "" && manager.state.DeviceID != deviceID || manager.state.Epoch < 0 || len(manager.state.Selections) > 8 || len(manager.state.Cleanup) > 16 {
+		return errors.New("stored EAP state is invalid")
 	}
 	seen := map[string]bool{}
 	for _, selection := range manager.state.Selections {
 		if !identifierPattern.MatchString(selection.Profile.ID) || selection.Adapter.ID == "" || seen[selection.Profile.ID] || selection.Fingerprint != "" && !identifierPattern.MatchString(selection.RequestID) {
-			return nil, errors.New("stored EAP selection is invalid")
+			return errors.New("stored EAP selection is invalid")
 		}
 		if len(selection.PriorIdentities) > 16 || slices.ContainsFunc(selection.PriorIdentities, func(value EAPProfileIdentity) bool {
 			return !validReadbackHash(value.Fingerprint) || value.IdentitySHA256 != "" && !validReadbackHash("sha256:"+value.IdentitySHA256)
 		}) || selection.IdentitySHA256 != "" && !validReadbackHash("sha256:"+selection.IdentitySHA256) {
-			return nil, errors.New("stored EAP removal identities are invalid")
+			return errors.New("stored EAP removal identities are invalid")
 		}
 		seen[selection.Profile.ID] = true
 	}
 	for _, identity := range []*eapIdentity{manager.state.Active, manager.state.Pending} {
 		if identity != nil && (!identifierPattern.MatchString(identity.RequestID) || len(identity.CSR) > 4096) {
-			return nil, errors.New("stored EAP identity is invalid")
+			return errors.New("stored EAP identity is invalid")
 		}
 		if identity != nil && identity.ActivationAnchor != nil {
 			a := identity.ActivationAnchor
 			if !identifierPattern.MatchString(a.ProfileID) || !validReadbackHash("sha256:"+a.ProfileSHA256) || a.ProfileRevision != "" && !validReadbackHash(a.ProfileRevision) {
-				return nil, errors.New("stored EAP activation anchor is invalid")
+				return errors.New("stored EAP activation anchor is invalid")
 			}
 		}
 	}
 	manager.savedState = slices.Clone(raw)
-	return manager, nil
+	return nil
 }
 
 // Observe is called for every authenticated configuration, independently of VPN versions.
@@ -577,15 +586,23 @@ func (manager *AdmissionManager) Remove(ctx context.Context, profileID string) (
 	if index < 0 {
 		return errors.New("EAP profile is not managed by this service")
 	}
-	selection := manager.state.Selections[index]
-	if err := manager.system.Remove(ctx, selection.Profile, selection.Adapter, append(slices.Clone(selection.PriorIdentities), EAPProfileIdentity{Fingerprint: selection.Fingerprint, IdentitySHA256: selection.IdentitySHA256})); err != nil {
-		return err
-	}
-	manager.detachSelection(index)
-	if err := manager.save(); err != nil {
+	if err := manager.removeSelection(ctx, index); err != nil {
 		return err
 	}
 	return manager.cleanup(ctx)
+}
+
+func (manager *AdmissionManager) removeSelection(ctx context.Context, index int) error {
+	if err := manager.removeOwnedSelection(ctx, manager.state.Selections[index]); err != nil {
+		return err
+	}
+	manager.detachSelection(index)
+	return manager.save()
+}
+
+func (manager *AdmissionManager) removeOwnedSelection(ctx context.Context, selection eapSelection) error {
+	identities := append(slices.Clone(selection.PriorIdentities), EAPProfileIdentity{Fingerprint: selection.Fingerprint, IdentitySHA256: selection.IdentitySHA256})
+	return manager.system.Remove(ctx, selection.Profile, selection.Adapter, identities)
 }
 
 func (manager *AdmissionManager) Connect(ctx context.Context, profileID string) error {

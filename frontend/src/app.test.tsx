@@ -47,9 +47,11 @@ import {
   checkServer,
   clearMihomoApp,
   clearHostSession,
+  configureServer,
   configureMihomoApp,
   connectNetwork,
   disconnectNetwork,
+  endpointOnboarding,
   getHostState,
   getMihomoAppStatus,
   getNetworkLinkStatus,
@@ -61,8 +63,10 @@ import {
   installSoftware,
   installUpdate,
   listSoftware,
+  macNetworkService,
   openBrowserURL,
   prepareServerSwitch,
+  retryHostedAllocation,
   refreshMihomoApp,
   selectMihomoApp,
 } from "@/native/host";
@@ -123,6 +127,8 @@ vi.mock("@/native/host", () => ({
   installUpdate: vi.fn(),
   clearHostSession: vi.fn().mockResolvedValue(undefined),
   getNetworkStatus: vi.fn(),
+  endpointOnboarding: vi.fn(),
+  macNetworkService: vi.fn().mockResolvedValue({ state: "legacy" }),
   getNetworkLinkStatus: vi.fn(),
   getAdmissionStatus: vi.fn(),
   runAdmissionAction: vi.fn(),
@@ -140,6 +146,9 @@ vi.mock("@/native/host", () => ({
   clearMihomoApp: vi.fn(),
   prepareServerSwitch: vi.fn(),
   activateServerSwitch: vi.fn(),
+  configureServer: vi.fn(),
+  resetServerConfiguration: vi.fn(),
+  retryHostedAllocation: vi.fn(),
   openLogDirectory: vi.fn(),
   listSoftware: vi.fn(),
   installSoftware: vi.fn(),
@@ -371,6 +380,7 @@ describe("desktop app", () => {
     vi.mocked(getVPNCurrentConnection).mockResolvedValue(null);
     vi.mocked(createVPNIntent).mockResolvedValue({intentId:"intent-1",token:"opaque-token",expiresAt:"2099-01-01T00:00:00Z"});
     vi.mocked(getNetworkStatus).mockResolvedValue(disconnectedNetworkStatus);
+    vi.mocked(endpointOnboarding).mockResolvedValue({state: "unavailable"});
     vi.mocked(getAdmissionStatus).mockResolvedValue({ supported: false, profiles: [], adapters: [] });
     vi.mocked(getNetworkLinkStatus).mockResolvedValue({
       connected: true,
@@ -539,13 +549,21 @@ describe("desktop app", () => {
       await vi.waitFor(() => expect(getAuthProviders).toHaveBeenCalledOnce());
       await vi.waitFor(() =>
         expect(
-          queryClient.getQueryState(["auth", "login-options"])?.status,
+          queryClient.getQueryState([
+            "auth",
+            "login-options",
+            useAppStore.getState().host?.serverUrl,
+          ])?.status,
         ).toBe("success"),
       );
       await vi.waitFor(() =>
-        expect(queryClient.getQueryState(["auth", "providers"])?.status).toBe(
-          "success",
-        ),
+        expect(
+          queryClient.getQueryState([
+            "auth",
+            "providers",
+            useAppStore.getState().host?.serverUrl,
+          ])?.status,
+        ).toBe("success"),
       );
     });
     await waitForUI(() =>
@@ -596,7 +614,149 @@ describe("desktop app", () => {
       status: "unconfigured",
       code: "server_not_configured",
     });
-    expect(container.textContent).toContain("检查并连接");
+    expect(
+      container.querySelector('input[autocomplete="username"]'),
+    ).not.toBeNull();
+    expect(container.textContent).toContain("连接设置");
+  });
+
+  it("keeps login and connection settings available when the saved Server is offline", async () => {
+    vi.mocked(getHostState).mockResolvedValueOnce({
+      ...hostState,
+      serverUrl: "https://offline.example.com",
+      configurationSource: "saved",
+    });
+    vi.mocked(checkServer).mockResolvedValueOnce({
+      status: "offline",
+      serverUrl: "https://offline.example.com",
+      code: "server_unreachable",
+    });
+    vi.mocked(getLoginOptions).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(getAuthProviders).mockRejectedValueOnce(new Error("offline"));
+
+    await renderApp();
+    await waitForUI(() =>
+      expect(container.textContent).toContain("无法连接服务"),
+    );
+
+    expect(
+      container.querySelector('input[autocomplete="username"]'),
+    ).not.toBeNull();
+    expect(container.textContent).toContain("连接设置");
+    expect(container.textContent).toContain("https://offline.example.com");
+  });
+
+  it("saves an enterprise address while the target Server is offline", async () => {
+    vi.mocked(getHostState).mockResolvedValueOnce({
+      ...hostState,
+      serverUrl: "https://offline.example.com",
+      configurationSource: "saved",
+    });
+    vi.mocked(checkServer)
+      .mockResolvedValueOnce({
+        status: "offline",
+        serverUrl: "https://offline.example.com",
+        code: "server_unreachable",
+      })
+      .mockResolvedValueOnce({
+        status: "offline",
+        serverUrl: "https://enterprise.example.com",
+        code: "server_unreachable",
+      });
+    vi.mocked(getLoginOptions).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(getAuthProviders).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(configureServer).mockResolvedValueOnce({
+      ...hostState,
+      serverUrl: "https://enterprise.example.com",
+      configurationSource: "saved",
+    });
+
+    await renderApp();
+    await waitForUI(() =>
+      expect(container.textContent).toContain("连接设置"),
+    );
+    const settingsButton = findButton(container, "连接设置");
+    await act(async () => settingsButton?.click());
+    await waitForUI(() =>
+      expect(
+        container.querySelector('input[autocomplete="url"]'),
+      ).not.toBeNull(),
+    );
+    const input = container.querySelector<HTMLInputElement>(
+      'input[autocomplete="url"]',
+    );
+    await setInput(input, "https://enterprise.example.com");
+    const save =
+      findButton(container, "重试") || findButton(container, "检查并连接");
+    await act(async () => save?.click());
+    await act(async () => {
+      await vi.waitFor(() =>
+        expect(configureServer).toHaveBeenCalledWith(
+          "https://enterprise.example.com",
+        ),
+      );
+    });
+    expect(useAppStore.getState().host?.serverUrl).toBe(
+      "https://enterprise.example.com",
+    );
+  });
+
+  it("shows hosted allocation status and retries without probing the default loopback", async () => {
+    vi.mocked(getHostState).mockResolvedValueOnce({
+      ...hostState,
+      serverUrl: "http://127.0.0.1:8080",
+      configurationSource: "hosted",
+      hostedAllocation: {
+        status: "failed",
+        code: "machine_allocation_unavailable",
+        retryable: true,
+      },
+    });
+    vi.mocked(getLoginOptions).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(getAuthProviders).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(retryHostedAllocation).mockResolvedValueOnce({
+      ...hostState,
+      serverUrl: "https://k7m2x9b4.app.opensoha.com",
+      configurationSource: "hosted",
+      hostedAllocation: { status: "resolved", alias: "k7m2x9b4" },
+    });
+
+    await renderApp();
+    await waitForUI(() =>
+      expect(container.textContent).toContain("本机设备地址尚未分配"),
+    );
+    expect(useAppStore.getState().connection).toMatchObject({
+      status: "unconfigured",
+      code: "hosted_alias_unassigned",
+    });
+    expect(checkServer).not.toHaveBeenCalledWith("http://127.0.0.1:8080");
+    const retry = findButton(container, "重试分配");
+    expect(retry).not.toBeNull();
+    await act(async () => retry?.click());
+    await act(async () => {
+      await vi.waitFor(() =>
+        expect(useAppStore.getState().host?.serverUrl).toBe(
+          "https://k7m2x9b4.app.opensoha.com",
+        ),
+      );
+    });
+  });
+
+  it("offers macOS network authorization before hosted login and only enables on click", async () => {
+    vi.mocked(getHostState).mockResolvedValueOnce({
+      ...hostState,
+      configurationSource: "hosted",
+      serverUrl: "http://127.0.0.1:8080",
+      hostedAllocation: { status: "unassigned", retryable: true },
+    });
+    vi.mocked(macNetworkService).mockResolvedValueOnce({ state: "not_registered" })
+      .mockResolvedValueOnce({ state: "requires_approval" });
+    await renderApp();
+    await waitForUI(() => expect(findButton(container, "启用网络服务")).not.toBeNull());
+    expect(macNetworkService).not.toHaveBeenCalledWith("enable");
+    await act(async () => findButton(container, "启用网络服务")?.click());
+    await waitForUI(() => expect(container.textContent).toContain("请在 macOS 系统设置的登录项中批准"));
+    expect(macNetworkService).toHaveBeenCalledWith("enable");
   });
 
   it("keeps an online Server distinct when bootstrap fails and retries startup", async () => {
@@ -912,13 +1072,21 @@ describe("desktop app", () => {
       await vi.waitFor(() => expect(getAuthProviders).toHaveBeenCalledOnce());
       await vi.waitFor(() =>
         expect(
-          queryClient.getQueryState(["auth", "login-options"])?.status,
+          queryClient.getQueryState([
+            "auth",
+            "login-options",
+            useAppStore.getState().host?.serverUrl,
+          ])?.status,
         ).toBe("success"),
       );
       await vi.waitFor(() =>
-        expect(queryClient.getQueryState(["auth", "providers"])?.status).toBe(
-          "success",
-        ),
+        expect(
+          queryClient.getQueryState([
+            "auth",
+            "providers",
+            useAppStore.getState().host?.serverUrl,
+          ])?.status,
+        ).toBe("success"),
       );
     });
 
@@ -1510,13 +1678,18 @@ describe("desktop app", () => {
     });
   });
 
-  it("keeps the current session when a new Server fails validation", async () => {
+  it("saves a new Server while offline and clears the old session", async () => {
     await renderAppToHome();
     await clickNavigation("设置");
     vi.mocked(checkServer).mockResolvedValueOnce({
       status: "offline",
       serverUrl: "https://new-soha.example.com",
       code: "server_unreachable",
+    });
+    vi.mocked(configureServer).mockResolvedValueOnce({
+      ...hostState,
+      serverUrl: "https://new-soha.example.com",
+      configurationSource: "saved",
     });
 
     await act(async () => {
@@ -1547,14 +1720,15 @@ describe("desktop app", () => {
     await act(async () => confirm?.click());
     await act(async () => {
       await vi.waitFor(() =>
-        expect(document.body.textContent).toContain(
-          "确认服务已启动且网络可达后重试",
+        expect(configureServer).toHaveBeenCalledWith(
+          "https://new-soha.example.com",
         ),
       );
     });
 
     expect(prepareServerSwitch).not.toHaveBeenCalled();
-    expect(useAppStore.getState().session?.user.userId).toBe("user-1");
+    expect(useAppStore.getState().session).toBeNull();
+    expect(document.body.textContent).toContain("登录");
   });
 
   it("clears the old session before activating a validated Server switch", async () => {
@@ -1608,13 +1782,21 @@ describe("desktop app", () => {
       await vi.waitFor(() => expect(getAuthProviders).toHaveBeenCalledOnce());
       await vi.waitFor(() =>
         expect(
-          queryClient.getQueryState(["auth", "login-options"])?.status,
+          queryClient.getQueryState([
+            "auth",
+            "login-options",
+            useAppStore.getState().host?.serverUrl,
+          ])?.status,
         ).toBe("success"),
       );
       await vi.waitFor(() =>
-        expect(queryClient.getQueryState(["auth", "providers"])?.status).toBe(
-          "success",
-        ),
+        expect(
+          queryClient.getQueryState([
+            "auth",
+            "providers",
+            useAppStore.getState().host?.serverUrl,
+          ])?.status,
+        ).toBe("success"),
       );
     });
 
@@ -1792,6 +1974,53 @@ describe("desktop app", () => {
     expect(button?.disabled).toBe(true);
     await act(async () => button?.click());
     expect(connectNetwork).not.toHaveBeenCalled();
+  });
+
+  it("starts Windows onboarding after device registration and shows pending approval", async () => {
+    vi.mocked(getHostState).mockResolvedValueOnce({
+      ...hostState, app: { ...hostState.app, platform: "windows", arch: "amd64" },
+    });
+    vi.mocked(endpointOnboarding).mockResolvedValue({ state: "pending" });
+    vi.mocked(getNetworkStatus).mockResolvedValue({ ...disconnectedNetworkStatus, state: "awaiting_enrollment" });
+    await renderAppToHome();
+    await clickNetworkTab("VPN");
+    await waitForUI(() => expect(container.textContent).toContain("入网申请已提交，正在等待管理员审批。"));
+    expect(endpointOnboarding).toHaveBeenCalledWith("sync", "access-token", expect.any(AbortSignal));
+    expect(vi.mocked(registerEndpointDevice).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(endpointOnboarding).mock.invocationCallOrder[0]);
+    expect(container.querySelector(".vpn-panel")).toBeNull();
+  });
+
+  it("retries device registration after the native account handoff succeeds", async () => {
+    vi.mocked(getHostState).mockResolvedValueOnce({
+      ...hostState, app: { ...hostState.app, platform: "windows", arch: "amd64" },
+    });
+    vi.mocked(registerEndpointDevice).mockRejectedValueOnce(new ApiError(409, "conflict", "Device is already registered"));
+    vi.mocked(endpointOnboarding).mockResolvedValueOnce({ state: "working" }).mockResolvedValue({ state: "pending" });
+    await renderAppToHome();
+    await waitForUI(() => expect(endpointOnboarding).toHaveBeenCalledWith("sync", "access-token", expect.any(AbortSignal)));
+
+    expect(endpointOnboarding).toHaveBeenNthCalledWith(1, "handoff", "access-token", expect.any(AbortSignal));
+    const [firstRegistration, secondRegistration] = vi.mocked(registerEndpointDevice).mock.invocationCallOrder;
+    const [handoff, sync] = vi.mocked(endpointOnboarding).mock.invocationCallOrder;
+    expect(firstRegistration).toBeLessThan(handoff);
+    expect(handoff).toBeLessThan(secondRegistration);
+    expect(secondRegistration).toBeLessThan(sync);
+  });
+
+  it("keeps polling onboarding while the service recovers the certificates", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      vi.mocked(endpointOnboarding)
+        .mockResolvedValueOnce({ state: "recovery_required" })
+        .mockResolvedValue({ state: "enrolled" });
+      const queryClient = await renderAppToHome();
+      const key = ["endpoint-onboarding", hostState.serverUrl, hostState.app.deviceId, principal.userId];
+      await waitForUI(() => expect(queryClient.getQueryData(key)).toEqual({ state: "recovery_required" }));
+      await act(async () => vi.advanceTimersByTime(15_000));
+      await waitForUI(() => expect(queryClient.getQueryData(key)).toEqual({ state: "enrolled" }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("connects macOS Auto using only the server intent and keeps scope out of native input", async () => {
@@ -2289,14 +2518,22 @@ async function waitForLoginQueries(queryClient: QueryClient) {
     await vi.waitFor(() => expect(getLoginOptions).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(getAuthProviders).toHaveBeenCalledOnce());
     await vi.waitFor(() =>
-      expect(queryClient.getQueryState(["auth", "login-options"])?.status).toBe(
-        "success",
-      ),
+      expect(
+        queryClient.getQueryState([
+          "auth",
+          "login-options",
+          useAppStore.getState().host?.serverUrl,
+        ])?.status,
+      ).toBe("success"),
     );
     await vi.waitFor(() =>
-      expect(queryClient.getQueryState(["auth", "providers"])?.status).toBe(
-        "success",
-      ),
+      expect(
+        queryClient.getQueryState([
+          "auth",
+          "providers",
+          useAppStore.getState().host?.serverUrl,
+        ])?.status,
+      ).toBe("success"),
     );
   });
 }

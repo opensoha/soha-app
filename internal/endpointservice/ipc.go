@@ -14,19 +14,25 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	IPCVersion          = 1
-	PipeName            = `\\.\pipe\OpenSoha.Soha.NetworkService`
-	maxIPCMessageBytes  = 2 << 20
-	ipcOperationTimeout = 125 * time.Second
+	IPCVersion              = 1
+	StateAwaitingEnrollment = "awaiting_enrollment"
+	PipeName                = `\\.\pipe\OpenSoha.Soha.NetworkService`
+	maxIPCMessageBytes      = 2 << 20
+	ipcOperationTimeout     = 125 * time.Second
+	ipcLocalDisable         = "endpoint_local_disable"
 )
 
-var ErrIPCUnsupported = errors.New("Soha network service is supported on Windows and macOS only")
+var errEndpointNotEnrolled = errors.New("endpoint is awaiting enrollment")
+
+var ErrIPCUnsupported = errors.New("the Soha network service is unavailable on this platform")
 
 type IPCRequest struct {
+	Onboarding    *OnboardingInput            `json:"onboarding,omitempty"`
 	UIScope       *NativeUIScope              `json:"uiScope,omitempty"`
 	Interception  *InterceptionIntent         `json:"interception,omitempty"`
 	ExpiresAt     *time.Time                  `json:"expiresAt,omitempty"`
@@ -41,6 +47,8 @@ type IPCRequest struct {
 }
 
 type IPCResponse struct {
+	Onboarding   *OnboardingReceipt  `json:"onboarding,omitempty"`
+	HostedAlias  string              `json:"hostedAlias,omitempty"`
 	Interception *InterceptionStatus `json:"interception,omitempty"`
 	Proxy        *ProxyWorkbench     `json:"proxy,omitempty"`
 	Version      int                 `json:"version"`
@@ -64,6 +72,56 @@ func ServeIPC(ctx context.Context, listener net.Listener, manager *Manager, logg
 	if listener == nil || manager == nil || logger == nil {
 		return errors.New("IPC server dependencies are invalid")
 	}
+	return serveIPC(ctx, listener, manager, logger)
+}
+
+// ServeBootstrapIPC only reports readiness before the machine has an enrollment.
+func ServeBootstrapIPC(ctx context.Context, listener net.Listener, logger *slog.Logger) error {
+	return serveIPC(ctx, listener, nil, logger)
+}
+
+func serveIPC(ctx context.Context, listener net.Listener, manager *Manager, logger *slog.Logger) error {
+	return ServeOnboardingIPC(ctx, listener, manager, logger, nil)
+}
+
+func ServeOnboardingIPC(ctx context.Context, listener net.Listener, manager *Manager, logger *slog.Logger, onboarding *OnboardingService) error {
+	return ServeEndpointIPC(ctx, listener, manager, logger, onboarding, nil)
+}
+
+// EndpointLocalCleanup serializes explicit service disable with IPC mutations.
+type EndpointLocalCleanup struct {
+	mu        sync.RWMutex
+	disabled  bool
+	authorize func(net.Conn) error
+	run       func(context.Context, *Manager) error
+}
+
+func (cleanup *EndpointLocalCleanup) disable(ctx context.Context, connection net.Conn, manager *Manager) error {
+	cleanup.mu.Lock()
+	defer cleanup.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := cleanup.authorize(connection); err != nil {
+		return err
+	}
+	if cleanup.disabled {
+		return nil
+	}
+	if err := cleanup.run(ctx, manager); err != nil {
+		return &IPCError{Code: "endpoint_local_cleanup_failed", Message: "Managed admission cleanup did not complete"}
+	}
+	cleanup.disabled = true
+	return nil
+}
+
+func ServeEndpointIPC(ctx context.Context, listener net.Listener, manager *Manager, logger *slog.Logger, onboarding *OnboardingService, cleanup *EndpointLocalCleanup) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var active sync.WaitGroup
+	defer func() {
+		cancel()
+		active.Wait()
+	}()
 	go func() {
 		<-ctx.Done()
 		_ = listener.Close()
@@ -80,9 +138,15 @@ func ServeIPC(ctx context.Context, listener net.Listener, manager *Manager, logg
 		}
 		select {
 		case slots <- struct{}{}:
+			if cleanup != nil {
+				active.Add(1)
+			}
 			go func() {
 				defer func() { <-slots }()
-				serveIPCConnection(ctx, connection, manager, logger)
+				if cleanup != nil {
+					defer active.Done()
+				}
+				serveEndpointIPCConnection(ctx, connection, manager, logger, onboarding, cleanup)
 			}()
 		case <-ctx.Done():
 			_ = connection.Close()
@@ -92,7 +156,17 @@ func ServeIPC(ctx context.Context, listener net.Listener, manager *Manager, logg
 }
 
 func serveIPCConnection(parent context.Context, connection net.Conn, manager *Manager, logger *slog.Logger) {
-	defer connection.Close()
+	serveIPCConnectionWithOnboarding(parent, connection, manager, logger, nil)
+}
+
+func serveIPCConnectionWithOnboarding(parent context.Context, connection net.Conn, manager *Manager, logger *slog.Logger, onboarding *OnboardingService) {
+	serveEndpointIPCConnection(parent, connection, manager, logger, onboarding, nil)
+}
+
+func serveEndpointIPCConnection(parent context.Context, connection net.Conn, manager *Manager, logger *slog.Logger, onboarding *OnboardingService, cleanup *EndpointLocalCleanup) {
+	defer func() { _ = connection.Close() }()
+	stop := context.AfterFunc(parent, func() { _ = connection.Close() })
+	defer stop()
 	deadline := time.Now().Add(ipcOperationTimeout)
 	if parentDeadline, ok := parent.Deadline(); ok && parentDeadline.Before(deadline) {
 		deadline = parentDeadline
@@ -100,14 +174,64 @@ func serveIPCConnection(parent context.Context, connection net.Conn, manager *Ma
 	_ = connection.SetDeadline(deadline)
 	requestCtx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
-	response := IPCResponse{Version: IPCVersion, Status: manager.Status()}
+	response := IPCResponse{Version: IPCVersion}
+	if manager == nil {
+		response.Status.State = StateAwaitingEnrollment
+		if onboarding != nil {
+			response.Status.Diagnostic = onboarding.awaitingDiagnostic()
+		}
+	} else {
+		response.Status = manager.Status()
+	}
 	raw, err := readIPCFrame(connection)
+	defer clear(raw)
 	if err == nil {
 		var request IPCRequest
 		if err = decodeStrict(raw, &request); err == nil {
+			guarded := cleanup != nil && request.Action != ipcLocalDisable
+			if guarded {
+				cleanup.mu.RLock()
+			}
 			response.RequestID = request.RequestID
+			if onboarding != nil && request.UIScope != nil {
+				if origin, normalizeErr := NormalizeOnboardingOrigin(request.UIScope.ServerURL); normalizeErr == nil {
+					request.UIScope.ServerURL = origin
+				}
+			}
 			if request.Version != IPCVersion || !identifierPattern.MatchString(request.RequestID) {
 				err = errors.New("invalid IPC envelope")
+			} else if request.Action == ipcLocalDisable {
+				if cleanup == nil || request != (IPCRequest{Version: request.Version, RequestID: request.RequestID, Action: ipcLocalDisable}) {
+					err = errors.New("invalid local network service disable request")
+				} else {
+					err = cleanup.disable(requestCtx, connection, manager)
+				}
+			} else if guarded && cleanup.disabled && request.Action != "status" {
+				err = errors.New("network service is awaiting disable")
+			} else if request.Action == "hosted_alias" {
+				if request != (IPCRequest{Version: request.Version, RequestID: request.RequestID, Action: "hosted_alias"}) {
+					err = errors.New("invalid hosted alias parameters")
+				} else {
+					response.HostedAlias, err = onboarding.hostedAlias(requestCtx, connection)
+				}
+			} else if onboarding != nil && isOnboardingAction(request.Action) {
+				if request.Onboarding == nil || request != (IPCRequest{Version: request.Version, RequestID: request.RequestID, Action: request.Action, Onboarding: request.Onboarding}) {
+					err = errors.New("invalid endpoint onboarding parameters")
+				} else {
+					var receipt OnboardingReceipt
+					receipt, err = onboarding.handle(requestCtx, connection, request.Action, *request.Onboarding)
+					if err == nil {
+						response.Onboarding = &receipt
+					}
+				}
+			} else if request.Onboarding != nil {
+				err = onboardingError("endpoint_onboarding_unavailable")
+			} else if manager == nil {
+				if request != (IPCRequest{Version: request.Version, RequestID: request.RequestID, Action: "status"}) {
+					err = errEndpointNotEnrolled
+				}
+			} else if onboarding != nil && !manager.allowManagedIPC(connection, request.Action) {
+				err = onboardingError("endpoint_onboarding_login_required")
 			} else {
 				if request.Action == "interception_status" || request.Action == "interception_set" || request.Action == "interception_ui_scope" {
 					if request.Connect != nil || request.Mihomo != nil || request.Admission != nil || request.Proxy != nil || request.PersonalRules != nil || request.ExpiresAt != nil || request.Action == "interception_status" && (request.Interception != nil || request.UIScope != nil) || request.Action == "interception_set" && (request.Interception == nil || request.UIScope != nil) || request.Action == "interception_ui_scope" && (request.UIScope == nil || request.Interception != nil) {
@@ -144,7 +268,11 @@ func serveIPCConnection(parent context.Context, connection net.Conn, manager *Ma
 						request.Admission != nil || request.Proxy != nil || request.PersonalRules != nil || request.ExpiresAt != nil {
 						err = errors.New("invalid strict admission UI scope parameters")
 					} else {
+						wasSignedIn := manager.hasManagedLogin(manager.now().UTC())
 						err = manager.options.UIPresence.observeAdmissionScope(connection, *request.UIScope, manager.now().UTC())
+						if err == nil && onboarding != nil && wasSignedIn && !manager.hasManagedLogin(manager.now().UTC()) {
+							response.Status, err = manager.Disconnect(requestCtx)
+						}
 					}
 				} else if request.Interception != nil || request.UIScope != nil {
 					err = errors.New("native interception requires a dedicated action")
@@ -178,14 +306,24 @@ func serveIPCConnection(parent context.Context, connection net.Conn, manager *Ma
 					response.Status, response.Mihomo, err = runIPCAction(requestCtx, manager, request)
 				}
 			}
+			if guarded {
+				cleanup.mu.RUnlock()
+			}
 		}
 	}
 	if err == nil {
 		response.OK = true
 	} else {
 		response.ErrorCode, response.ErrorMessage = "operation_failed", "Network operation failed"
+		if errors.Is(err, errEndpointNotEnrolled) {
+			response.ErrorCode, response.ErrorMessage = "endpoint_not_enrolled", "This device is awaiting enrollment"
+		}
 		if errors.Is(err, proxypolicy.ErrRevisionConflict) {
 			response.ErrorCode = "rule_revision_conflict"
+		}
+		var ipcErr *IPCError
+		if errors.As(err, &ipcErr) {
+			response.ErrorCode, response.ErrorMessage = ipcErr.Code, ipcErr.Message
 		}
 		if response.RequestID == "" {
 			response.ErrorCode, response.ErrorMessage = "invalid_request", "IPC request is invalid"
@@ -203,6 +341,19 @@ func serveIPCConnection(parent context.Context, connection net.Conn, manager *Ma
 		}
 		_ = writeIPCFrame(connection, encoded)
 	}
+}
+
+func (manager *Manager) allowManagedIPC(connection net.Conn, action string) bool {
+	switch action {
+	case "status", "admission_ui_presence", "ui_presence", "interception_ui_scope", "interception_status":
+		return true
+	case "admission_remove":
+		if allowUnixAdminAdmissionCleanup(connection) {
+			return true
+		}
+	}
+	now := manager.now().UTC()
+	return manager.hasManagedLogin(now) && manager.options.UIPresence.Observe(connection, now) == nil
 }
 
 func runIPCAction(ctx context.Context, manager *Manager, request IPCRequest) (Status, *MihomoAppStatus, error) {
@@ -263,6 +414,18 @@ func CallIPC(ctx context.Context, action string, input *ConnectInput) (Status, e
 	return callStatusIPC(ctx, IPCRequest{Action: action, Connect: input})
 }
 
+func DisableManagedEndpointIPC(ctx context.Context) error {
+	connection, err := dialIPC(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = connection.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stop()
+	_, err = exchangeIPCStatus(ctx, connection, IPCRequest{Action: ipcLocalDisable})
+	return err
+}
+
 func CallAdmissionUIScopeIPC(ctx context.Context, scope NativeUIScope) error {
 	_, err := callStatusIPC(ctx, IPCRequest{Action: "admission_ui_presence", UIScope: &scope})
 	return err
@@ -274,6 +437,10 @@ func callStatusIPC(ctx context.Context, request IPCRequest) (Status, error) {
 		return Status{}, err
 	}
 	defer connection.Close()
+	return exchangeIPCStatus(ctx, connection, request)
+}
+
+func exchangeIPCStatus(ctx context.Context, connection net.Conn, request IPCRequest) (Status, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
 	}
@@ -337,6 +504,11 @@ func CallMihomoIPC(ctx context.Context, action string, input *MihomoAppInput) (M
 }
 
 func validIPCStatus(status Status) bool {
+	if status.State == StateAwaitingEnrollment {
+		return status.RuntimeID == "" && status.DeviceID == "" && status.SessionID == "" &&
+			status.ConfigurationVersion == 0 && status.PolicyVersion == 0 && status.ChannelControls == nil &&
+			status.MihomoMode == ""
+	}
 	validMihomo := status.MihomoMode == "" && status.MihomoProfileID == "" && status.MihomoProfileRevision == 0 || slicesContains([]string{"managed_follow", "app_subscription"}, status.MihomoMode) && identifierPattern.MatchString(status.MihomoProfileID) && status.MihomoProfileRevision > 0
 	return slicesContains([]string{StateDisconnected, StateConnecting, StateConnected, StateDegraded}, status.State) && identifierPattern.MatchString(status.RuntimeID) && identifierPattern.MatchString(status.DeviceID) && status.ConfigurationVersion >= 0 && status.PolicyVersion >= 0 && status.MihomoPolicyVersion >= 0 && status.UptimeSeconds >= 0 && validMihomo && validIPCChannelStatus(status.ChannelControls)
 }

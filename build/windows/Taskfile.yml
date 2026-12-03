@@ -117,9 +117,10 @@ tasks:
   package:
     summary: Packages the application
     cmds:
-      - task: '{{if eq (.FORMAT | default "nsis") "msix"}}create:msix:package{{else}}create:nsis:installer{{end}}'
+      - task: '{{if eq (.FORMAT | default "nsis") "msix"}}create:msix:package{{else if eq .FORMAT "msi"}}create:msi:installer{{else}}create:nsis:installer{{end}}'
         vars:
           INSTALL_SCOPE: '{{.INSTALL_SCOPE | default "machine"}}'
+          MSI_VERSION: '{{.MSI_VERSION}}'
     vars:
       FORMAT: '{{.FORMAT | default "nsis"}}'
       INSTALL_SCOPE: '{{.INSTALL_SCOPE | default "machine"}}'
@@ -134,24 +135,37 @@ tasks:
 
   create:nsis:installer:
     summary: Creates an NSIS installer
-    dir: build/windows/nsis
     deps:
       - task: build
+        vars:
+          ARCH: '{{.ARCH}}'
     preconditions:
       - sh: '{{if eq .INSTALL_SCOPE "machine"}}exit 0{{else}}exit 1{{end}}'
         msg: "Soha endpoint networking requires INSTALL_SCOPE=machine"
     cmds:
-      # Create the Microsoft WebView2 bootstrapper if it doesn't exist
-      - '{{.LOCAL_VERIFY}} wails3 generate webview2bootstrapper -dir "{{.ROOT_DIR}}/build/windows/nsis"'
-      - |
-        {{if eq OS "windows"}}
-        makensis -DARG_WAILS_{{.ARG_FLAG}}_BINARY="{{.ROOT_DIR}}\{{.BIN_DIR}}\{{.APP_NAME}}.exe" -DARG_SOHA_SERVICE_BINARY="{{.ROOT_DIR}}\{{.BIN_DIR}}\soha-app-service.exe" project.nsi
-        {{else}}
-        makensis -DARG_WAILS_{{.ARG_FLAG}}_BINARY="{{.ROOT_DIR}}/{{.BIN_DIR}}/{{.APP_NAME}}.exe" -DARG_SOHA_SERVICE_BINARY="{{.ROOT_DIR}}/{{.BIN_DIR}}/soha-app-service.exe" project.nsi
-        {{end}}
+      - '{{.LOCAL_VERIFY}} {{if eq OS "windows"}}python{{else}}python3{{end}} build/windows/package_nsis.py prepare {{.ARCH}} --bin-dir "{{.BIN_DIR}}"'
+      - '{{.LOCAL_VERIFY}} {{if eq OS "windows"}}python{{else}}python3{{end}} build/windows/package_nsis.py package {{.ARCH}} --bin-dir "{{.BIN_DIR}}"'
     vars:
       ARCH: '{{.ARCH | default ARCH}}'
-      ARG_FLAG: '{{if eq .ARCH "amd64"}}AMD64{{else}}ARM64{{end}}'
+      INSTALL_SCOPE: '{{.INSTALL_SCOPE | default "machine"}}'
+
+  create:msi:installer:
+    summary: Creates a machine-scope MSI with WiX 5.0.2
+    platforms: [windows]
+    deps:
+      - task: build
+        vars:
+          ARCH: '{{.ARCH}}'
+    requires:
+      vars: [MSI_VERSION]
+    preconditions:
+      - sh: '{{if eq .INSTALL_SCOPE "machine"}}exit 0{{else}}exit 1{{end}}'
+        msg: "Soha endpoint networking requires INSTALL_SCOPE=machine"
+    cmds:
+      - '{{.LOCAL_VERIFY}} python build/windows/package_nsis.py prepare {{.ARCH}} --bin-dir "{{.BIN_DIR}}"'
+      - '{{.LOCAL_VERIFY}} python build/windows/package_nsis.py package-msi {{.ARCH}} --bin-dir "{{.BIN_DIR}}" --version "{{.MSI_VERSION}}"'
+    vars:
+      ARCH: '{{.ARCH | default ARCH}}'
       INSTALL_SCOPE: '{{.INSTALL_SCOPE | default "machine"}}'
 
   create:msix:package:

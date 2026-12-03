@@ -2,6 +2,7 @@ import { ProxyWorkbenchPanel } from '@/proxy/workbench'
 import { ChannelControlsPanel } from '@/channel-controls-panel'
 import { ManagedVPNPanel } from "@/vpn-panel";
 import { AdmissionPanel } from "@/admission-panel";
+import { NetworkDoctorPanel } from "@/network-doctor";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ApiOutlined,
@@ -37,7 +38,7 @@ import {
   Tag,
 } from "antd";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useOutletContext, useSearchParams } from "react-router-dom";
 import {
   ApiError,
   changePassword,
@@ -57,10 +58,12 @@ import { type Text, useText } from "@/i18n";
 import { networkChoiceScope } from "@/network-choice-preferences";
 import {
   HostError,
+  type EndpointOnboardingStatus,
   activateServerSwitch,
   checkForUpdates,
   checkServer,
   clearMihomoApp,
+  configureServer,
   configureMihomoApp,
   getHostState,
   getMihomoAppStatus,
@@ -71,10 +74,13 @@ import {
   installUpdate,
   installSoftware,
   listSoftware,
+  macNetworkService,
   openBrowserURL,
   openLogDirectory,
   prepareServerSwitch,
   refreshMihomoApp,
+  resetServerConfiguration,
+  retryHostedAllocation,
   selectMihomoApp,
 } from "@/native/host";
 import {
@@ -129,9 +135,22 @@ export function ConnectionPage() {
     try {
       const checked = await checkServer(serverUrl);
       setConnection(checked);
-      if (checked.status !== "online") return;
+      if (checked.code === "invalid_server_url") return;
       if (host && checked.serverUrl === host.serverUrl) {
-        navigate("/", { replace: true });
+        navigate(
+          checked.status === "online" ? "/" : "/login",
+          { replace: true },
+        );
+        return;
+      }
+      if (checked.status !== "online") {
+        if (session) return;
+        const nextHost = await configureServer(checked.serverUrl);
+        clearSession();
+        queryClient.clear();
+        setHost(nextHost);
+        setConnection(checked);
+        navigate("/login", { replace: true });
         return;
       }
       await queryClient.cancelQueries();
@@ -159,6 +178,22 @@ export function ConnectionPage() {
       } else {
         setLocalError(readableError(error, text));
       }
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const restoreDefaultServer = async () => {
+    setPending(true);
+    setLocalError(null);
+    try {
+      const nextHost = await resetServerConfiguration();
+      setHost(nextHost);
+      setConnection({ status: "unconfigured", serverUrl: nextHost.serverUrl });
+      queryClient.clear();
+      navigate("/login", { replace: true });
+    } catch (error) {
+      setLocalError(readableError(error, text));
     } finally {
       setPending(false);
     }
@@ -222,6 +257,11 @@ export function ConnectionPage() {
                 : text.connect}
             </Button>
           </Form>
+          {!session && !host?.managedByEnvironment && host?.configurationSource === "saved" ? (
+            <Button block disabled={pending} onClick={() => void restoreDefaultServer()}>
+              {text.restoreDefaultServer}
+            </Button>
+          ) : null}
         </section>
       </main>
     </div>
@@ -239,14 +279,22 @@ export function LoginPage() {
   const authAttemptPending = useRef(false);
   const providerController = useRef<AbortController | null>(null);
   const host = useAppStore((state) => state.host);
+  const connection = useAppStore((state) => state.connection);
+  const setHost = useAppStore((state) => state.setHost);
+  const setConnection = useAppStore((state) => state.setConnection);
   const commitSession = useAppStore((state) => state.commitSession);
+  const hostedUnassigned =
+    host?.configurationSource === "hosted" &&
+    host.hostedAllocation?.status !== "resolved";
   const optionsQuery = useQuery({
-    queryKey: ["auth", "login-options"],
+    queryKey: ["auth", "login-options", host?.serverUrl],
     queryFn: getLoginOptions,
+    enabled: !hostedUnassigned,
   });
   const providersQuery = useQuery({
-    queryKey: ["auth", "providers"],
+    queryKey: ["auth", "providers", host?.serverUrl],
     queryFn: getAuthProviders,
+    enabled: !hostedUnassigned,
   });
   const options = optionsQuery.data;
   const providers = (providersQuery.data || []).filter(
@@ -313,36 +361,30 @@ export function LoginPage() {
     setProviderPending(null);
   };
 
-  if (optionsQuery.isLoading || providersQuery.isLoading) {
-    return (
-      <div className="startup-state">
-        <Skeleton active paragraph={{ rows: 5 }} />
-      </div>
-    );
-  }
-  if (optionsQuery.isError || providersQuery.isError) {
-    return (
-      <Result
-        extra={
-          <Button
-            icon={<ReloadOutlined />}
-            onClick={() =>
-              void Promise.all([
-                optionsQuery.refetch(),
-                providersQuery.refetch(),
-              ])
-            }
-          >
-            {text.retry}
-          </Button>
-        }
-        status="error"
-        subTitle={text.offlineHelp}
-        title={text.offlineTitle}
-      />
-    );
-  }
+  const { mutate: retryLoginAllocation, isPending: allocationPending } = useMutation({
+    mutationFn: retryHostedAllocation,
+    onSuccess: (nextHost) => {
+      setHost(nextHost);
+      if (nextHost.hostedAllocation?.status === "resolved") {
+        setConnection({ status: "checking", serverUrl: nextHost.serverUrl });
+      }
+    },
+    onError: (error) => message.error(readableError(error, text)),
+  });
+  useEffect(() => {
+    if (hostedUnassigned && host?.hostedAllocation?.status === "unassigned") {
+      retryLoginAllocation();
+    }
+  }, [hostedUnassigned, host?.hostedAllocation?.status, retryLoginAllocation]);
 
+  const loginOptionsUnavailable =
+    optionsQuery.isError || providersQuery.isError;
+  const connectionCopy =
+    connection &&
+    connection.status !== "online" &&
+    connection.status !== "checking"
+      ? connectionMessage(connection, text)
+      : null;
   const logo = options?.branding?.loginLogoUrl;
   return (
     <div className="login-screen" data-platform={host?.app.platform}>
@@ -367,8 +409,49 @@ export function LoginPage() {
             {providerPending ? providerPending.name : text.loginDescription}
           </p>
           <div className="login-server">
-            <i /> {host?.serverUrl}
+            <i />{" "}
+            {hostedUnassigned
+              ? text.hostedAllocationUnassigned
+              : host?.serverUrl}
           </div>
+          {!hostedUnassigned && (connectionCopy || loginOptionsUnavailable) ? (
+            <Alert
+              action={(
+                <Button
+                  onClick={() =>
+                    void Promise.all([
+                      optionsQuery.refetch(),
+                      providersQuery.refetch(),
+                    ])
+                  }
+                  size="small"
+                >
+                  {text.retry}
+                </Button>
+              )}
+              description={connectionCopy?.description || text.offlineHelp}
+              showIcon
+              title={connectionCopy?.title || text.offlineTitle}
+              type="warning"
+            />
+          ) : null}
+          {hostedUnassigned ? (
+            <Alert
+              action={(
+                <Button loading={allocationPending} onClick={() => retryLoginAllocation()} size="small">
+                  {text.hostedAllocationRetry}
+                </Button>
+              )}
+              description={text.hostedAllocationHelp}
+              showIcon
+              title={text.hostedAllocationFailed}
+              type="warning"
+            />
+          ) : null}
+          {host?.app.platform === "darwin" ? <MacNetworkAuthorization allowDisable showSetup={hostedUnassigned} /> : null}
+          {hostedUnassigned && host?.app.platform === "linux" ? (
+            <Alert title={text.networkLinuxServiceSetup} type="info" />
+          ) : null}
           {providerPending ? (
             <div aria-live="polite" className="provider-waiting" role="status">
               <Spin size="large" />
@@ -1043,11 +1126,124 @@ export function ProfilePage() {
 
 type NetworkConnectionMedium = "wifi" | "wired";
 
+type EndpointOnboardingControls = {
+  status?: EndpointOnboardingStatus;
+  working: boolean;
+  retry: () => Promise<unknown>;
+  change: (action: "remove" | "restart") => Promise<EndpointOnboardingStatus>;
+};
+
+function MacNetworkAuthorization({ allowDisable = false, showSetup = true }: { allowDisable?: boolean; showSetup?: boolean }) {
+  const text = useText();
+  const { modal } = App.useApp();
+  const client = useQueryClient();
+  const key = ["mac-network-service-authorization"];
+  const authorization = useQuery({
+    queryKey: key,
+    queryFn: () => macNetworkService("status"),
+    retry: false,
+    refetchOnWindowFocus: "always",
+    refetchInterval: (query) => query.state.data?.state === "requires_approval" ? 5_000 : false,
+  });
+  const change = useMutation({
+    mutationFn: (action: "enable" | "disable") => macNetworkService(action),
+    onSuccess: (status) => {
+      client.setQueryData(key, status);
+      void client.invalidateQueries({ queryKey: ["network-status"] });
+      void client.invalidateQueries({ queryKey: ["endpoint-onboarding"] });
+    },
+  });
+  const state = authorization.data?.state;
+  if (state === "legacy" || state === "enabled" && !allowDisable) return null;
+  if (!showSetup && state !== "enabled" && state !== "requires_approval") return null;
+  if (state === "enabled") {
+    return (
+      <Button size="small" loading={change.isPending} onClick={() => modal.confirm({
+        title: text.networkMacServiceDisable,
+        content: text.networkMacServiceDisablePrompt,
+        okText: text.networkMacServiceDisable,
+        onOk: () => change.mutateAsync("disable"),
+      })}>
+        {text.networkMacServiceDisable}
+      </Button>
+    );
+  }
+  const error = authorization.isError || change.isError;
+  if (authorization.isPending) return null;
+  const description = error ? text.networkServiceAuthorizationError :
+    state === "requires_approval" ? text.networkMacServiceApproval :
+      state === "not_registered" ? text.networkMacServiceOptIn : text.networkMacServiceInstall;
+  return (
+    <Alert
+      title={<span role="status">{description}</span>}
+      type={error ? "warning" : "info"}
+      action={state === "not_registered" || state === "requires_approval" ? (
+        <Button size="small" onClick={() => change.mutate("enable")} loading={change.isPending}>
+          {text.networkMacServiceEnable}
+        </Button>
+      ) : undefined}
+    />
+  );
+}
+
 export function NetworkPage() {
   const text = useText();
+  const { modal } = App.useApp();
+  const onboarding = useOutletContext<EndpointOnboardingControls | null>();
+  const platform = useAppStore((state) => state.host?.app.platform);
+  const managedPlatform = platform === "windows" || platform === "darwin" || platform === "linux";
+  const service = useQuery({
+    queryKey: ["network-status"],
+    queryFn: getNetworkStatus,
+    enabled: managedPlatform,
+    retry: false,
+    refetchInterval: 5_000,
+  });
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedTab = searchParams.get("tab");
   const tab = requestedTab === "vpn" || requestedTab === "wired" || requestedTab === "proxy" ? requestedTab : "wifi";
+
+  const enrollment = onboarding?.status;
+  const enrollmentState = enrollment?.state;
+  const recovery = service.data?.diagnostic === "endpoint_credentials_recovery_required" || enrollmentState === "recovery_required";
+  const pending = enrollmentState === "pending";
+  const conflict = enrollmentState === "conflict";
+  const revoked = enrollmentState === "revoked";
+  const removed = enrollmentState === "removed";
+  const offline = enrollmentState === "offline";
+  const reject = enrollmentState === "rejected" || enrollmentState === "expired";
+  const canRemove = pending || recovery || enrollmentState === "expired" || enrollment?.code === "endpoint_onboarding_session_changed";
+  const failed = conflict || revoked || offline || reject || recovery;
+  const blocked = conflict || revoked || removed || recovery;
+  const changeEnrollment = (action: "remove" | "restart") => {
+    if (action === "restart") return onboarding?.change(action);
+    modal.confirm({ title: text.networkOnboardingRemove, content: text.networkOnboardingRemovePrompt, okText: text.networkOnboardingRemove,
+      okButtonProps: { danger: true }, onOk: () => onboarding?.change(action) });
+  };
+  const enrollmentNote = recovery ? text.networkOnboardingRecovery : conflict ? text.networkOnboardingOwnerConflict :
+    revoked ? text.networkOnboardingRevoked : removed ? text.networkOnboardingRemoved : offline ? text.networkOnboardingOffline :
+    enrollment?.code === "endpoint_onboarding_device_limit" ? text.networkOnboardingLimit : reject ? text.networkOnboardingRejected :
+    pending ? text.networkOnboardingPending : onboarding?.working ? text.networkOnboardingWorking : text.networkAwaitingEnrollmentHint;
+  const localNotice = managedPlatform ? (
+    service.data?.state === "awaiting_enrollment" || blocked ? (
+      <Alert title={text.networkAwaitingEnrollment} description={<span role="status">{enrollmentNote}</span>} type={failed ? "warning" : "info"} showIcon
+        action={onboarding && (failed || pending || removed) ? <Space wrap>
+          <Button size="small" loading={onboarding.working} onClick={() => {
+            if (removed || recovery || revoked || enrollmentState === "expired") void changeEnrollment("restart");
+            else void onboarding.retry();
+          }}>{removed || recovery || revoked || enrollmentState === "expired" ? text.networkOnboardingRestart : text.retry}</Button>
+          {canRemove ? <Button size="small" disabled={onboarding.working} onClick={() => changeEnrollment("remove")}>{text.networkOnboardingRemove}</Button> : null}
+        </Space> : undefined} />
+    ) : service.isError && platform !== "darwin" ? (
+      <Alert
+        title={text.networkServiceStopped}
+        description={platform === "linux" ? text.networkLinuxServiceSetup : text.networkServiceRepair}
+        action={<Button loading={service.isFetching} onClick={() => service.refetch()} size="small">{text.retry}</Button>}
+        type="warning"
+        showIcon
+      />
+    ) : null
+  ) : null;
 
   return (
     <Page title={text.network}>
@@ -1068,8 +1264,14 @@ export function NetworkPage() {
             value={tab}
           />
         </div>
-        {tab === "vpn" ? <SettingsPage view="vpn" /> :
-          tab === "proxy" ? <ProxyPage /> : <NetworkAdmissionView medium={tab} />}
+        {platform === "darwin" ? <MacNetworkAuthorization allowDisable /> : null}
+        {localNotice ?? (
+          tab === "vpn" ? <SettingsPage view="vpn" /> :
+            tab === "proxy" ? <ProxyPage /> : <NetworkAdmissionView medium={tab} />
+        )}
+        {!localNotice && managedPlatform && offline ? <Alert title={<span role="status">{text.networkOnboardingOffline}</span>} type="warning" showIcon /> : null}
+        {!localNotice && managedPlatform && (enrollmentState === "enrolled" || offline) ? <Button size="small" disabled={onboarding?.working} onClick={() => changeEnrollment("remove")}>{text.networkOnboardingRemove}</Button> : null}
+        <NetworkDoctorPanel />
       </div>
     </Page>
   );
@@ -1160,6 +1362,7 @@ export function SettingsPage({ view = "settings" }: { view?: SettingsView }) {
   const [serverModalOpen, setServerModalOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
+  const [serverActionPending, setServerActionPending] = useState(false);
   const host = useAppStore((state) => state.host);
   const session = useAppStore((state) => state.session);
   const themeMode = useAppStore((state) => state.themeMode);
@@ -1255,9 +1458,19 @@ export function SettingsPage({ view = "settings" }: { view?: SettingsView }) {
     setSwitchError(null);
     try {
       const checked = await checkServer(serverUrl);
-      if (checked.status !== "online") {
+      if (checked.code === "invalid_server_url") {
         const copy = connectionMessage(checked, text);
         setSwitchError(`${copy.title}: ${copy.description}`);
+        return;
+      }
+      if (checked.status !== "online") {
+        const nextHost = await configureServer(checked.serverUrl);
+        clearSession();
+        queryClient.clear();
+        setHost(nextHost);
+        setConnection(checked);
+        setServerModalOpen(false);
+        navigate("/login", { replace: true });
         return;
       }
       if (checked.serverUrl === host?.serverUrl) {
@@ -1297,6 +1510,27 @@ export function SettingsPage({ view = "settings" }: { view?: SettingsView }) {
       setSwitching(false);
     }
   };
+
+  const retryAllocation = async () => {
+    setServerActionPending(true);
+    try {
+      const nextHost = await retryHostedAllocation();
+      setHost(nextHost);
+      setConnection({ status: "checking", serverUrl: nextHost.serverUrl });
+      if (nextHost.hostedAllocation?.status === "resolved") {
+        clearSession();
+        queryClient.clear();
+        navigate("/login", { replace: true });
+      } else {
+        message.error(text.hostedAllocationFailed);
+      }
+    } catch (error) {
+      message.error(readableError(error, text));
+    } finally {
+      setServerActionPending(false);
+    }
+  };
+
 
   const app = host?.app;
   const updateStatus = updateQuery.data;
@@ -1380,15 +1614,39 @@ export function SettingsPage({ view = "settings" }: { view?: SettingsView }) {
           <section className="settings-section">
             <h2>{text.connection}</h2>
             <SettingRow
-              description={host?.serverUrl}
+              description={
+                host?.configurationSource === "hosted" &&
+                host.hostedAllocation?.status !== "resolved"
+                  ? text.hostedAllocationUnassigned
+                  : host?.serverUrl
+              }
               label={text.currentServer}
             >
               {host?.managedByEnvironment ? (
                 <Tag>{text.environmentManaged}</Tag>
               ) : (
-                <Button onClick={openServerModal}>{text.changeServer}</Button>
+                <Space wrap>
+                  <Button onClick={openServerModal}>{text.changeServer}</Button>
+                  {host?.configurationSource === "hosted" &&
+                  host.hostedAllocation?.status !== "resolved" ? (
+                    <Button
+                      loading={serverActionPending}
+                      onClick={() => void retryAllocation()}
+                    >
+                      {text.hostedAllocationRetry}
+                    </Button>
+                  ) : null}
+                </Space>
               )}
             </SettingRow>
+            {host?.configurationSource === "hosted" &&
+            host.hostedAllocation?.status !== "resolved" ? (
+              <Alert
+                description={text.hostedAllocationHelp}
+                showIcon
+                type="warning"
+              />
+            ) : null}
           </section>
           <section className="settings-section"><ChannelControlsPanel /></section>
         </>
@@ -1671,7 +1929,7 @@ export function SettingsPage({ view = "settings" }: { view?: SettingsView }) {
                   type="primary"
                 >
                   {updateStatus.installMode === "external"
-                    ? text.openRelease
+                    ? (updateStatus.installerFormat ? text.downloadUpdateInstaller : text.openRelease)
                     : text.installUpdate}
                 </Button>
               ) : null}

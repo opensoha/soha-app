@@ -124,6 +124,7 @@ func runBuild(arguments []string) error {
 	previousSignature := flags.String("previous-signature", "", "previous manifest signature")
 	previousEXE := flags.String("previous-exe", "", "previous signed Windows executable")
 	previousPublicKey := flags.String("previous-public-key", "", "raw previous Ed25519 public key")
+	windowsEnterprise := flags.Bool("windows-enterprise", false, "build the signed Windows installer manifest")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
@@ -165,7 +166,7 @@ func runBuild(arguments []string) error {
 			PublicKey:      publicKey,
 		}
 	}
-	return buildRelease(*directory, *version, *channel, strings.TrimSpace(string(notes)), publishedAt, privateKey, previous)
+	return buildReleaseWithOptions(*directory, *version, *channel, strings.TrimSpace(string(notes)), publishedAt, privateKey, previous, releaseOptions{windowsEnterprise: *windowsEnterprise})
 }
 
 func runVerify(arguments []string) error {
@@ -173,6 +174,7 @@ func runVerify(arguments []string) error {
 	directory := flags.String("dir", "", "downloaded release directory")
 	publicKeyPath := flags.String("public-key", "", "raw Ed25519 public key")
 	previousEXE := flags.String("previous-exe", "", "previous signed Windows executable when a delta is present")
+	windowsEnterprise := flags.Bool("windows-enterprise", false, "verify the signed Windows installer manifest")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
@@ -183,10 +185,14 @@ func runVerify(arguments []string) error {
 	if err != nil {
 		return err
 	}
-	return verifyRelease(*directory, publicKey, *previousEXE)
+	return verifyReleaseWithOptions(*directory, publicKey, *previousEXE, releaseOptions{windowsEnterprise: *windowsEnterprise})
 }
 
 func buildRelease(directory, version, channel, notes string, publishedAt time.Time, privateKey ed25519.PrivateKey, previous *previousRelease) error {
+	return buildReleaseWithOptions(directory, version, channel, notes, publishedAt, privateKey, previous, releaseOptions{})
+}
+
+func buildReleaseWithOptions(directory, version, channel, notes string, publishedAt time.Time, privateKey ed25519.PrivateKey, previous *previousRelease, options releaseOptions) error {
 	if err := validateVersionChannel(version, channel); err != nil {
 		return err
 	}
@@ -294,13 +300,22 @@ func buildRelease(directory, version, channel, notes string, publishedAt time.Ti
 	if err := os.WriteFile(filepath.Join(directory, signatureName), []byte(signature), 0o644); err != nil {
 		return err
 	}
+	if options.windowsEnterprise {
+		if err := buildWindowsEnterpriseBundle(directory, version, channel, privateKey); err != nil {
+			return err
+		}
+	}
 	if err := writeChecksums(directory); err != nil {
 		return err
 	}
-	return verifyRelease(directory, privateKey.Public().(ed25519.PublicKey), previousExecutable)
+	return verifyReleaseWithOptions(directory, privateKey.Public().(ed25519.PublicKey), previousExecutable, options)
 }
 
 func verifyRelease(directory string, publicKey ed25519.PublicKey, previousExecutable string) error {
+	return verifyReleaseWithOptions(directory, publicKey, previousExecutable, releaseOptions{})
+}
+
+func verifyReleaseWithOptions(directory string, publicKey ed25519.PublicKey, previousExecutable string, options releaseOptions) error {
 	if err := verifyChecksums(directory); err != nil {
 		return err
 	}
@@ -344,6 +359,15 @@ func verifyRelease(directory string, publicKey ed25519.PublicKey, previousExecut
 	zipName := fmt.Sprintf("soha-app-v%s-darwin-arm64.zip", release.Version)
 	if err := verifyAppZIP(filepath.Join(directory, zipName)); err != nil {
 		return err
+	}
+	if options.windowsEnterprise {
+		enterpriseAssets, err := verifyWindowsEnterpriseBundle(directory, release.Version, release.Channel, publicKey)
+		if err != nil {
+			return err
+		}
+		for name := range enterpriseAssets {
+			allowed[name] = true
+		}
 	}
 
 	windows := release.Targets["windows-amd64"]

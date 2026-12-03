@@ -10,6 +10,7 @@ helper="$resources/../Library/Helpers/soha-app-service"
 state=/var/db/opensoha/network-service
 target=/Library/PrivilegedHelperTools/com.opensoha.network-service
 plist=/Library/LaunchDaemons/com.opensoha.network-service.plist
+[ ! -e "$state/managed/desktop-uid.json" ] || { echo 'Managed Soha enrollment already exists. Explicit administrator migration is required.' >&2; exit 1; }
 [ -f "$helper" ] && [ ! -L "$helper" ] || { echo 'Bundled service is missing.' >&2; exit 1; }
 /usr/bin/codesign --verify --strict "$helper"
 for directory in /var/db/opensoha "$state" /var/run/opensoha /Library/PrivilegedHelperTools; do

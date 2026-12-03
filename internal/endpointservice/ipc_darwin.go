@@ -35,16 +35,14 @@ func ListenIPC(identity string) (net.Listener, error) {
 
 func listenDarwinIPC(path string, uid uint32) (net.Listener, error) {
 	directory := filepath.Dir(path)
-	if err := os.MkdirAll(directory, 0o755); err != nil {
+	if err := prepareDarwinIPCDirectory(directory); err != nil {
 		return nil, err
 	}
-	if err := ownedDarwinPath(directory, os.Geteuid(), false); err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lockFD, err := unix.Open(path+".lock", unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, err
 	}
+	lock := os.NewFile(uintptr(lockFD), path+".lock")
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = lock.Close()
 		return nil, errors.New("network service is already running")
@@ -79,6 +77,26 @@ func listenDarwinIPC(path string, uid uint32) (net.Listener, error) {
 		}
 	}
 	return &darwinIPCListener{UnixListener: listener, uid: uid, lock: lock}, nil
+}
+
+func prepareDarwinIPCDirectory(directory string) error {
+	if err := os.Mkdir(directory, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	fd, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return err
+	}
+	if int(stat.Uid) != os.Geteuid() || stat.Mode&0o022 != 0 {
+		return errors.New("network service directory has an unexpected owner or permissions")
+	}
+	// The launch daemon's 0077 umask also applies to a newly made socket directory.
+	return unix.Fchmod(fd, 0o755)
 }
 
 func (l *darwinIPCListener) Accept() (net.Conn, error) {
