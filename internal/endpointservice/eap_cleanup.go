@@ -76,6 +76,10 @@ func (manager *AdmissionManager) detachSelection(index int) {
 }
 
 func (manager *AdmissionManager) cleanup(ctx context.Context) error {
+	return manager.cleanupWithRevocation(ctx, true)
+}
+
+func (manager *AdmissionManager) cleanupWithRevocation(ctx context.Context, revoke bool) error {
 	retained := map[string]bool{}
 	for _, selection := range manager.state.Selections {
 		for _, encoded := range selection.Profile.CACertificates {
@@ -92,7 +96,7 @@ func (manager *AdmissionManager) cleanup(ctx context.Context) error {
 		job.CACertificates = slices.DeleteFunc(slices.Clone(job.CACertificates), func(encoded string) bool {
 			return retained[eapCertificateHash(encoded)]
 		})
-		if job.Certificate != nil {
+		if revoke && job.Certificate != nil {
 			if control, ok := manager.control.(interface {
 				RevokeEAPCertificate(context.Context, EAPCertificateRevokeRequest) (EAPCertificateRevokeResult, error)
 			}); ok {

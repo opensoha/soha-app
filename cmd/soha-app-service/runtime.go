@@ -15,15 +15,24 @@ import (
 )
 
 type endpointRuntime struct {
-	manager  *endpointservice.Manager
-	listener net.Listener
-	logger   *slog.Logger
-	native   *endpointservice.CoordinatedExecutor
+	manager    *endpointservice.Manager
+	listener   net.Listener
+	logger     *slog.Logger
+	native     *endpointservice.CoordinatedExecutor
+	onboarding *endpointservice.OnboardingService
+	cleanup    *endpointservice.EndpointLocalCleanup
 }
 
 func newEndpointRuntime(configPath, version string, logger *slog.Logger) (*endpointRuntime, error) {
 	config, err := endpointservice.LoadConfig(configPath)
 	if err != nil {
+		return nil, err
+	}
+	return newEndpointRuntimeFromConfig(config, version, logger)
+}
+
+func newEndpointRuntimeFromConfig(config endpointservice.Config, version string, logger *slog.Logger) (*endpointRuntime, error) {
+	if err := configureBundledComponents(&config); err != nil {
 		return nil, err
 	}
 	controlHTTP, devicePublicKey, err := config.ControlHTTPClient()
@@ -42,10 +51,6 @@ func newEndpointRuntime(configPath, version string, logger *slog.Logger) (*endpo
 		return nil, err
 	}
 	var mihomo endpointservice.MihomoRuntime
-	var capabilities []string
-	if endpointservice.NativeChannelsSupported() {
-		capabilities = append(capabilities, "windows-channel-controls-v1")
-	}
 	if config.MihomoConfigured() {
 		secret, err := config.MihomoControllerSecret()
 		if err != nil {
@@ -55,37 +60,10 @@ func newEndpointRuntime(configPath, version string, logger *slog.Logger) (*endpo
 		if err != nil {
 			return nil, err
 		}
-		capabilities = append(capabilities, "mihomo", "mihomo-policy-v1", "mihomo-dns-pin-v1")
 	}
-	var eapSystem endpointservice.EAPSystem
-	if endpointservice.NativeEAPSupported() {
-		eapSystem, err = endpointservice.NewNativeEAPSystem(config)
-		if err != nil {
-			return nil, err
-		}
-		capabilities = append(capabilities, "eap-profile-v1", "eap-certificate-lifecycle-v1")
-		tlsSupported := true
-		capabilityCtx, cancelCapability := context.WithTimeout(context.Background(), 3*time.Second)
-		if tlsSystem, ok := eapSystem.(interface {
-			TLSSupport(context.Context, endpointservice.AdmissionProfile) (bool, string)
-		}); ok {
-			tlsSupported, _ = tlsSystem.TLSSupport(capabilityCtx, endpointservice.AdmissionProfile{WifiSecurity: "wpa2-enterprise"})
-		}
-		if tlsSupported {
-			capabilities = append(capabilities, "radius-eap-tls-v1")
-		}
-		defer cancelCapability()
-		if passwordSystem, ok := eapSystem.(endpointservice.EAPPasswordSystem); ok {
-			if supported, _ := passwordSystem.PasswordSupport(capabilityCtx, endpointservice.AdmissionProfile{EAPMethod: "ttls", InnerMethod: "pap", WifiSecurity: "wpa2-enterprise"}); supported {
-				capabilities = append(capabilities, "radius-eap-ttls-pap-v1")
-			}
-		}
-	}
-	if uiPresence != nil {
-		capabilities = append(capabilities, "endpoint-ui-presence-v1")
-	}
-	if config.StrictAdmissionUILease {
-		capabilities = append(capabilities, "endpoint-ui-lease-v1")
+	capabilities, eapSystem, err := endpointRuntimeCapabilities(context.Background(), config, uiPresence)
+	if err != nil {
+		return nil, err
 	}
 	control, err := endpointservice.NewControlClient(config.ControlURL, config.RuntimeID, controlHTTP, 5*time.Minute, capabilities...)
 	if err != nil {
@@ -173,7 +151,12 @@ func newEndpointRuntime(configPath, version string, logger *slog.Logger) (*endpo
 			return nil, err
 		}
 	}
-	manager, err := endpointservice.NewManager(endpointservice.ManagerOptions{Channels: channels, ControlURL: config.ControlURL, ConfigurationStatePath: filepath.Join(config.StateDirectory, "configuration-floor.json"), Admission: admission, UIPresence: uiPresence, CheckVPNHealth: system.CheckVPNHealth, RuntimeID: config.RuntimeID, DeviceID: config.DeviceID, PollInterval: time.Minute, HeartbeatInterval: time.Minute, RenewBefore: 30 * time.Second, MaxClockSkew: 5 * time.Minute}, control, executor, telemetry, logger)
+	manager, err := endpointservice.NewManager(endpointservice.ManagerOptions{
+		Channels: channels, ControlURL: config.ControlURL, ConfigurationStatePath: filepath.Join(config.StateDirectory, "configuration-floor.json"),
+		Admission: admission, UIPresence: uiPresence, RequireManagedLogin: config.ManagedOnboarding(), ManagedCredentialExpiry: config.ManagedCredentialExpiry,
+		ManagedCredentialsReleased: config.ManagedCredentialsReleased, CheckVPNHealth: system.CheckVPNHealth,
+		RuntimeID: config.RuntimeID, DeviceID: config.DeviceID, PollInterval: time.Minute, HeartbeatInterval: time.Minute, RenewBefore: 30 * time.Second, MaxClockSkew: 5 * time.Minute,
+	}, control, executor, telemetry, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +165,52 @@ func newEndpointRuntime(configPath, version string, logger *slog.Logger) (*endpo
 		return nil, err
 	}
 	return &endpointRuntime{manager: manager, listener: listener, logger: logger, native: native}, nil
+}
+
+func endpointRuntimeCapabilities(ctx context.Context, config endpointservice.Config, uiPresence *endpointservice.UIProcessPresence) ([]string, endpointservice.EAPSystem, error) {
+	var capabilities []string
+	if endpointservice.NativeChannelsSupported() {
+		capabilities = append(capabilities, "windows-channel-controls-v1")
+	}
+	if config.MihomoConfigured() {
+		capabilities = append(capabilities, "mihomo", "mihomo-policy-v1", "mihomo-dns-pin-v1")
+	}
+	var eapSystem endpointservice.EAPSystem
+	if endpointservice.NativeEAPSupported() {
+		var err error
+		eapSystem, err = endpointservice.NewNativeEAPSystem(config)
+		if err != nil {
+			return nil, nil, err
+		}
+		capabilityCtx, cancelCapability := context.WithTimeout(ctx, 3*time.Second)
+		defer cancelCapability()
+		tlsSupported := true
+		if tlsSystem, ok := eapSystem.(interface {
+			TLSSupport(context.Context, endpointservice.AdmissionProfile) (bool, string)
+		}); ok {
+			tlsSupported, _ = tlsSystem.TLSSupport(capabilityCtx, endpointservice.AdmissionProfile{WifiSecurity: "wpa2-enterprise"})
+		}
+		var passwordSupported bool
+		if passwordSystem, ok := eapSystem.(endpointservice.EAPPasswordSystem); ok {
+			passwordSupported, _ = passwordSystem.PasswordSupport(capabilityCtx, endpointservice.AdmissionProfile{EAPMethod: "ttls", InnerMethod: "pap", WifiSecurity: "wpa2-enterprise"})
+		}
+		if tlsSupported || passwordSupported || !config.ManagedOnboarding() {
+			capabilities = append(capabilities, "eap-profile-v1", "eap-certificate-lifecycle-v1")
+		}
+		if tlsSupported {
+			capabilities = append(capabilities, "radius-eap-tls-v1")
+		}
+		if passwordSupported {
+			capabilities = append(capabilities, "radius-eap-ttls-pap-v1")
+		}
+	}
+	if uiPresence != nil {
+		capabilities = append(capabilities, "endpoint-ui-presence-v1")
+	}
+	if config.StrictAdmissionUILease {
+		capabilities = append(capabilities, "endpoint-ui-lease-v1")
+	}
+	return capabilities, eapSystem, nil
 }
 
 func ensureEnrollment(config endpointservice.Config, wireGuardPublicKey, devicePublicKey, version string, control *endpointservice.ControlClient) error {
@@ -222,7 +251,7 @@ func (runtime *endpointRuntime) Run(ctx context.Context) error {
 	errorsChannel := make(chan error, 2)
 	go func() { errorsChannel <- runtime.manager.Run(runCtx) }()
 	go func() {
-		errorsChannel <- endpointservice.ServeIPC(runCtx, runtime.listener, runtime.manager, runtime.logger)
+		errorsChannel <- endpointservice.ServeEndpointIPC(runCtx, runtime.listener, runtime.manager, runtime.logger, runtime.onboarding, runtime.cleanup)
 	}()
 	var result error
 	received := 0

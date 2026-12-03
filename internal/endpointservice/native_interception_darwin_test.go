@@ -206,7 +206,7 @@ func TestDarwinNativeSnapshotBoundary(t *testing.T) {
 	if err != nil || snapshot.PrimaryServiceID != "service-a" || snapshot.Generation == 0 || len(snapshot.Resolvers) != 1 || snapshot.Resolvers[0].Interface.ID != iface.ID {
 		t.Fatalf("snapshot scope: %v", err)
 	}
-	if snapshot.Settings[8].Before.DNS == nil || !snapshot.Settings[8].Before.DNS.Automatic {
+	if snapshot.Settings[len(darwinProxyFields)].Before.DNS == nil || !snapshot.Settings[len(darwinProxyFields)].Before.DNS.Automatic {
 		t.Fatal("automatic DNS baseline missing")
 	}
 	p.calls.console = func(uint32, uint32) error { return errDarwinNative }

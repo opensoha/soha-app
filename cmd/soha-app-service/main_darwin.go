@@ -34,13 +34,16 @@ func runDarwin(args []string) error {
 	if len(args) == 1 && args[0] == "version" {
 		return json.NewEncoder(os.Stdout).Encode(map[string]string{"name": "soha-app-service", "version": resolvedVersion()})
 	}
-	if len(args) > 1 || (len(args) == 1 && args[0] != "run") {
-		return errors.New("usage: soha-app-service [run|version]")
+	if len(args) > 1 || (len(args) == 1 && args[0] != "run" && args[0] != "run-managed") {
+		return errors.New("usage: soha-app-service [run|run-managed|version]")
 	}
 	if os.Geteuid() != 0 {
 		return errors.New("run the macOS network service using its installed launch daemon")
 	}
 	path := filepath.Join(endpointservice.DarwinStateDirectory, "service.json")
+	if len(args) == 1 && args[0] == "run-managed" {
+		return runDarwinManaged(path)
+	}
 	if err := validateDarwinPath(path); err != nil {
 		return err
 	}
@@ -74,6 +77,44 @@ func runDarwin(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 	return runtime.Run(ctx)
+}
+
+func runDarwinManaged(legacyConfig string) error {
+	for _, legacy := range []string{legacyConfig, "/Library/LaunchDaemons/com.opensoha.network-service.plist"} {
+		if _, err := os.Lstat(legacy); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("existing administrator-provisioned macOS network service requires explicit migration")
+		}
+	}
+	directory := filepath.Join("/private"+endpointservice.DarwinStateDirectory, "managed")
+	if err := endpointservice.UnixManagedState(directory); err != nil {
+		return err
+	}
+	console, err := os.Stat("/dev/console")
+	if err != nil {
+		return err
+	}
+	stat, ok := console.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errors.New("macOS console owner is unavailable")
+	}
+	uid, err := endpointservice.UnixManagedDesktopUID(directory, 0)
+	needsOwner := errors.Is(err, os.ErrNotExist)
+	if needsOwner {
+		uid = stat.Uid
+	}
+	if err != nil && !needsOwner || uid == 0 {
+		return fmt.Errorf("macOS managed service is waiting for an eligible console owner: %w", err)
+	}
+	service, err := endpointservice.NewDarwinOnboardingService(directory, resolvedVersion(), hostedAllocatorURL, uid)
+	if err != nil {
+		return err
+	}
+	if needsOwner {
+		if _, err := endpointservice.UnixManagedDesktopUID(directory, uid); err != nil {
+			return err
+		}
+	}
+	return runUnixEndpointOnboarding(service, uid, endpointservice.NewUnixEndpointDisable(service, uid))
 }
 
 // Resolve only Apple's /var alias; reject symlinks and writable parents below it.

@@ -22,6 +22,7 @@ BINARY = "usr/libexec/opensoha/soha-app-service"
 UNIT_PATH = "etc/systemd/system/" + UNIT
 RECEIPT = STATE + "/install-receipt.json"
 PENDING_INSTALL = STATE + "/install-pending.json"
+SERVICE_CONFIG = STATE + "/service.json"
 INSTALL_MODES = {BINARY: 0o755, UNIT_PATH: 0o644}
 
 
@@ -82,11 +83,9 @@ class Platform:
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return json.loads(result.stdout)
 
-    def ipc(self, action, admission, pid):
+    def ipc(self, action, pid):
         request_id = str(uuid.uuid4())
         request = {"version": 1, "requestId": request_id, "action": action}
-        if admission is not None:
-            request["admission"] = admission
         raw = json.dumps(request).encode()
         def read_exact(connection, size):
             data = b""
@@ -109,17 +108,20 @@ class Platform:
             response = json.loads(read_exact(connection, length))
             if response.get("version") != 1 or response.get("requestId") != request_id or response.get("ok") is not True:
                 raise RuntimeError("Admission IPC action failed; preserve service and inspect its status")
-            return response.get("admission", {})
+            return response.get("status" if action == "status" else "admission", {})
 
-    def remove_profile(self, profile_id, pid):
-        self.ipc("admission_remove", {"profileId": profile_id}, pid)
+    def cleanup_local(self, binary):
+        subprocess.run([str(binary), "cleanup-local"], check=True, timeout=120)
 
-    def ready(self, pid):
+    def ready(self, pid, bootstrap=False):
         deadline = time.monotonic() + 10
         while True:
             try:
-                status = self.ipc("admission_status", None, pid)
-                if status.get("supported") is not True:
+                status = self.ipc("status" if bootstrap else "admission_status", pid)
+                if bootstrap:
+                    if status.get("state") not in ("awaiting_enrollment", "disconnected", "connecting", "connected", "degraded"):
+                        raise RuntimeError("Managed service returned an invalid readiness state")
+                elif status.get("supported") is not True:
                     raise RuntimeError("Native admission unavailable: inspect NetworkManager version, supplicant methods and service privileges")
                 return
             except (FileNotFoundError, ConnectionRefusedError):
@@ -174,8 +176,23 @@ class Manager:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
+    def configure_bootstrap(self, uid):
+        if type(uid) is not int or not 0 < uid <= 2147483647:
+            raise RuntimeError("Choose one non-root desktop UID")
+        self.platform.available()
+        config = {"allowedUserUid": uid, "stateDirectory": "/" + STATE, "bootstrap": True}
+        path = self.path(SERVICE_CONFIG)
+        if os.path.lexists(path):
+            self.protected(path, True)
+            if strict_json(path) != config:
+                raise RuntimeError("Existing service configuration belongs to a different mode or desktop UID")
+            return
+        if any(os.path.lexists(self.path(relative)) for relative in (RECEIPT, PENDING_INSTALL, *INSTALL_MODES)):
+            raise RuntimeError("Existing service installation requires its original configuration")
+        self.write(SERVICE_CONFIG, (json.dumps(config) + "\n").encode(), 0o600)
+
     def configuration(self):
-        path = self.path(STATE + "/service.json")
+        path = self.path(SERVICE_CONFIG)
         self.protected(path, True)
         config = strict_json(path)
         uid = config.get("allowedUserUid")
@@ -183,6 +200,10 @@ class Manager:
                 config.get("stateDirectory") != "/" + STATE or config.get("mihomoControllerUrl") or
                 config.get("mihomoControllerSecretFile") or config.get("wireGuardExecutable")):
             raise RuntimeError("Linux admission requires an explicit desktop UID and protected admission-only configuration")
+        if "bootstrap" in config:
+            if config["bootstrap"] is not True or set(config) != {"stateDirectory", "allowedUserUid", "bootstrap"}:
+                raise RuntimeError("Invalid managed Linux bootstrap configuration")
+            return digest(path)
         for key in ("controlCaFile", "controlCertFile", "controlKeyFile", "ingestCaFile", "ingestCertFile", "ingestKeyFile"):
             value = config.get(key)
             if key.startswith("control") and not value:
@@ -280,29 +301,10 @@ class Manager:
             raise RuntimeError("Service transition in progress; retry after it settles")
         return info
 
-    def cleanup_admission(self, info):
-        state_path = self.path(STATE + "/eap-state.json")
-        if not state_path.exists():
-            return
-        self.protected(state_path, True)
-        state = strict_json(state_path)
-        selections = state.get("selections", [])
-        if state.get("version") != 1 or not isinstance(selections, list) or len(selections) > 8:
-            raise RuntimeError("Invalid admission recovery state")
-        if not selections:
-            return
-        pid = int(info.get("MainPID", "0"))
-        if not pid:
-            raise RuntimeError("Managed admission remains: start the verified service and remove profiles in the App before retrying")
-        for selection in selections:
-            profile_id = selection.get("profile", {}).get("id", "")
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", profile_id):
-                raise RuntimeError("Invalid managed admission identity")
-            self.platform.remove_profile(profile_id, pid)
-
     def install(self, assets):
         self.platform.available()
         config_hash = self.configuration()
+        bootstrap = strict_json(self.path(SERVICE_CONFIG)).get("bootstrap") is True
         receipt = self.receipt()
         files = self.installed_files()
         pending = self.pending_install(receipt, files, config_hash)
@@ -328,12 +330,20 @@ class Manager:
             raise RuntimeError("Packaged service version does not match the App package")
         new_receipt = {"version": 1, "packageVersion": manifest["version"], "configSha256": config_hash,
                        "files": {BINARY: manifest["files"]["soha-app-service"], UNIT_PATH: manifest["files"][UNIT]}}
-        self.validate_receipt(new_receipt)
-        if pending is not None and pending["target"] != new_receipt:
-            raise RuntimeError("Resume installation using the same verified package " + pending["target"]["packageVersion"])
         payloads = {BINARY: (assets / "soha-app-service").read_bytes(), UNIT_PATH: (assets / UNIT).read_bytes()}
         if any(hashlib.sha256(payload).hexdigest() != new_receipt["files"][path] for path, payload in payloads.items()):
             raise RuntimeError("Packaged service assets changed during verification")
+        if bootstrap:
+            # Reading another UID's /proc/<pid>/exe for peer authentication
+            # needs CAP_SYS_PTRACE. Keep the manually provisioned unit unchanged.
+            base = b"\nCapabilityBoundingSet=CAP_CHOWN\n"
+            if payloads[UNIT_PATH].count(base) != 1:
+                raise RuntimeError("Unexpected managed service capability template")
+            payloads[UNIT_PATH] = payloads[UNIT_PATH].replace(base, b"\nCapabilityBoundingSet=CAP_CHOWN CAP_SYS_PTRACE\n", 1)
+            new_receipt["files"][UNIT_PATH] = hashlib.sha256(payloads[UNIT_PATH]).hexdigest()
+        self.validate_receipt(new_receipt)
+        if pending is not None and pending["target"] != new_receipt:
+            raise RuntimeError("Resume installation using the same verified package " + pending["target"]["packageVersion"])
         if pending is None:
             pending = {"version": 1, "previous": receipt, "target": new_receipt}
             # Preserve the previous receipt until both files and service readiness are confirmed.
@@ -358,7 +368,7 @@ class Manager:
         current = self.owned_unit(True)
         if current.get("ActiveState") != "active" or int(current.get("MainPID", "0")) <= 0:
             raise RuntimeError("Service did not start; use systemctl status and rerun the same verified installation")
-        self.platform.ready(int(current["MainPID"]))
+        self.platform.ready(int(current["MainPID"]), bootstrap=bootstrap)
         files = self.installed_files()
         if files != new_receipt["files"] or self.pending_install(self.receipt(), files, self.configuration()) != pending:
             raise RuntimeError("Pending service installation changed before committing the receipt")
@@ -375,15 +385,18 @@ class Manager:
             raise RuntimeError("Resume installation using the same verified package " + pending["target"]["packageVersion"] + " before uninstalling")
         if files != (receipt["files"] if receipt else dict.fromkeys(INSTALL_MODES)):
             raise RuntimeError("Installed service or unit drifted; refusing removal")
-        info = self.owned_unit(receipt is not None)
+        self.owned_unit(receipt is not None)
         if not receipt:
             return
         if receipt.get("configSha256") != self.configuration():
             raise RuntimeError("Configuration drifted; refusing automatic cleanup")
-        self.cleanup_admission(info)
         self.platform.command("disable", "--now", UNIT)
-        if int(self.platform.info().get("MainPID", "0")) != 0:
+        stopped = self.owned_unit(True)
+        if int(stopped.get("MainPID", "0")) != 0 or stopped.get("ActiveState") not in ("inactive", "failed"):
             raise RuntimeError("Service process has not stopped")
+        if self.installed_files() != receipt["files"] or self.configuration() != receipt["configSha256"]:
+            raise RuntimeError("Installed service or configuration changed before local cleanup")
+        self.platform.cleanup_local(self.path(BINARY))
         for relative, expected in receipt["files"].items():
             path = self.path(relative)
             self.protected(path)
@@ -393,13 +406,16 @@ class Manager:
             self.path(relative).unlink()
         self.path(RECEIPT).unlink()
         self.platform.command("daemon-reload")
-        # Never delete service.json, enrollment identity, keys, state directories or unrelated profiles.
+        # Administrator configuration, the machine alias and unrelated profiles remain intact.
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "uninstall"))
+    parser.add_argument("--bootstrap-uid", type=int, help="explicitly enable managed onboarding for this desktop UID")
     args = parser.parse_args()
+    if args.bootstrap_uid is not None and args.action != "install":
+        parser.error("--bootstrap-uid requires install")
     if sys.platform != "linux" or os.geteuid() != 0:
         raise RuntimeError("Explicit root authorization on Linux is required; ordinary App launch never installs this service")
     manager = Manager()
@@ -415,6 +431,8 @@ def main():
         manager.protected(lock_path, True)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action == "install":
+            if args.bootstrap_uid is not None:
+                manager.configure_bootstrap(args.bootstrap_uid)
             manager.install(Path(__file__).resolve().parent)
         else:
             manager.uninstall()

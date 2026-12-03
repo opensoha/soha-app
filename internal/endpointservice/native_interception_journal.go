@@ -146,7 +146,7 @@ func validateNativeJournal(j nativeJournal) error {
 	if len(j.Steps) > nativeMaxJournalChanges {
 		return errors.New("native change count exceeds safe limit")
 	}
-	if j.Quiesce != nil && !j.Quiesce.DNS {
+	if j.Quiesce != nil && !j.Quiesce.DNS && !j.Quiesce.LocalDNS {
 		for _, step := range j.Steps {
 			if step.Change.Kind == "dns" {
 				return errors.New("DNS change lacks a DNS quiesce plan")

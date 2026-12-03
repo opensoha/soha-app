@@ -68,10 +68,11 @@ type AppInfo struct {
 }
 
 type hostState struct {
-	ServerURL            string  `json:"serverUrl"`
-	ConfigurationSource  string  `json:"configurationSource"`
-	ManagedByEnvironment bool    `json:"managedByEnvironment"`
-	App                  AppInfo `json:"app"`
+	ServerURL            string                  `json:"serverUrl"`
+	ConfigurationSource  string                  `json:"configurationSource"`
+	ManagedByEnvironment bool                    `json:"managedByEnvironment"`
+	HostedAllocation     *hostedAllocationStatus `json:"hostedAllocation,omitempty"`
+	App                  AppInfo                 `json:"app"`
 }
 
 type appHost struct {
@@ -92,6 +93,8 @@ type appHost struct {
 	credentialsBlocked    atomic.Bool
 	credentialKeyring     keyring.Keyring
 	desktopAuthMu         sync.Mutex
+	endpointOnboardingMu  sync.Mutex
+	networkDisabled       bool
 	desktopAuthTimeout    time.Duration
 	rendererReady         sync.Once
 	nativeMu              sync.RWMutex
@@ -104,6 +107,11 @@ type appHost struct {
 	meshDelegationMu      sync.Mutex
 	meshDevice            meshLocalDevice
 	runtimeAPI            http.Handler
+	presetURL             string
+	hostedAllocatorURL    string
+	machineAllocations    machineAllocationStore
+	hostedMu              sync.Mutex
+	hostedAllocation      *hostedAllocationStatus
 }
 
 type proxyTargetContextKey struct{}
@@ -178,8 +186,14 @@ func (h *appHost) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		h.handleConnectionCheck(writer, request)
 	case request.URL.Path == hostPrefix+"/connections/switch":
 		h.handleConnectionSwitch(writer, request)
+	case request.URL.Path == hostPrefix+"/connections/configure":
+		h.handleConnectionConfigure(writer, request)
 	case request.URL.Path == hostPrefix+"/connections/activate":
 		h.handleConnectionActivate(writer, request)
+	case request.URL.Path == hostPrefix+"/connections/reset":
+		h.handleConnectionReset(writer, request)
+	case request.URL.Path == hostPrefix+"/hosted-allocation/retry":
+		h.handleHostedAllocationRetry(writer, request)
 	case request.URL.Path == hostPrefix+"/session/clear":
 		h.handleSessionClear(writer, request)
 	case request.URL.Path == hostPrefix+"/logs/open":
@@ -196,6 +210,8 @@ func (h *appHost) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		h.handleMeshOpenInbox(writer, request)
 	case request.URL.Path == hostPrefix+"/auth/desktop/start":
 		h.handleDesktopAuth(writer, request)
+	case request.URL.Path == hostPrefix+"/network/onboarding":
+		h.handleEndpointOnboarding(writer, request)
 	case request.URL.Path == hostPrefix || strings.HasPrefix(request.URL.Path, hostPrefix+"/"):
 		if !isTrustedAppRequest(request) {
 			writeError(writer, http.StatusForbidden, "untrusted_origin", "Request origin is not allowed")
@@ -271,8 +287,19 @@ func (h *appHost) currentState() hostState {
 		ServerURL:            h.target.Load().String(),
 		ConfigurationSource:  source,
 		ManagedByEnvironment: h.locked,
+		HostedAllocation:     h.hostedAllocationSnapshot(),
 		App:                  info,
 	}
+}
+
+func (h *appHost) hostedAllocationSnapshot() *hostedAllocationStatus {
+	h.hostedMu.Lock()
+	defer h.hostedMu.Unlock()
+	if h.hostedAllocation == nil {
+		return nil
+	}
+	status := *h.hostedAllocation
+	return &status
 }
 
 func (h *appHost) hasPendingSwitch() bool {
@@ -284,6 +311,10 @@ func (h *appHost) hasPendingSwitch() bool {
 func (h *appHost) handleAPI(writer http.ResponseWriter, request *http.Request) {
 	if !isTrustedAppRequest(request) {
 		writeError(writer, http.StatusForbidden, "untrusted_origin", "Request origin is not allowed")
+		return
+	}
+	if isNativeEndpointOnboardingPath(request.URL.Path) {
+		writeError(writer, http.StatusForbidden, "endpoint_onboarding_native_only", "Endpoint onboarding uses the native service")
 		return
 	}
 	h.sessionMu.Lock()
@@ -369,7 +400,7 @@ func (h *appHost) handleConnectionSwitch(writer http.ResponseWriter, request *ht
 		return
 	}
 	check := h.checkServer(request.Context(), input.ServerURL)
-	if check.Status != connectionOnline {
+	if check.Code == "invalid_server_url" {
 		writeData(writer, http.StatusUnprocessableEntity, check)
 		return
 	}

@@ -110,6 +110,20 @@ Windows test builds report the installer release as an external update; they nev
 
 ## Linux Native Admission Service
 
+For managed desktop enrollment on systemd with NetworkManager, an administrator can enable the
+service for one local desktop account after installing the `.deb` or `.rpm`:
+
+```sh
+sudo /usr/bin/python3 /usr/share/soha-app/network-service/manage.py install --bootstrap-uid "$(id -u)"
+```
+
+Run this from the intended desktop user's session. The package-installed executable and socket
+peer UID must match. Sign in to Soha to enroll. The service keeps the managed identity and
+hosted short-code allocation in its root-only state directory. After a package upgrade, rerun
+the same command for the same UID to update the installed helper. Use `manage.py uninstall`
+before decommissioning the service. The hosted short code remains available for reinstallation.
+Linux supports the existing native NetworkManager admission features.
+
 Linux `.deb`, `.rpm` and Arch packages include a same-version service binary, systemd unit,
 password-free configuration example, administrator management script and checksum manifest
 under `/usr/share/soha-app/network-service`. The normal Linux build also produces
@@ -174,12 +188,13 @@ Explicit service removal (also used by package removal, not package upgrade):
 sudo /usr/bin/python3 /usr/share/soha-app/network-service/manage.py uninstall
 ```
 
-Removal uses the verified service PID/root IPC peer to remove its managed admission profiles,
-then disables the exact owned unit and removes only receipt-matching helper/unit files. It never
-removes provisioning credentials, state directories or unrelated user network profiles. If the
-service is stopped while managed admission remains, or cleanup fails, removal refuses to discard
-recovery information: restore/start the verified original service, finish profile removal in the
-App, and retry. If `install-pending.json` remains after an interrupted installation or upgrade,
+Removal disables the exact owned unit and runs its verified root helper's local cleanup. The helper
+uses protected ownership records to remove Soha admission profiles and keys even when the service is
+stopped or its enrollment credentials have expired. Managed enrollment and network keys are removed
+locally after their admission cleanup, and the machine alias and administrator provisioning are
+preserved. If cleanup fails, the helper, unit and recovery records remain available for the administrator
+to resolve the reported issue and retry. If the installed helper predates `cleanup-local`, update it
+from the verified package first. If `install-pending.json` remains after an interrupted installation or upgrade,
 rerun `manage.py install` from the same verified package before uninstalling. This root-only journal
 records the exact old and new file hashes and the configuration hash. The installer resumes only from
 those identities and commits its final receipt after the service passes the IPC readiness check.
@@ -189,17 +204,30 @@ remain separate release gates.
 
 ## Windows Endpoint Network Service
 
-The machine-wide installer includes `soha-app-service.exe`, which owns the endpoint WireGuard private key, split routes, DNS, lease renewal, optional mihomo reconciliation, and fail-closed cleanup. The desktop App can only query, connect, or disconnect through `\\.\pipe\OpenSoha.Soha.NetworkService`; the pipe ACL admits LocalSystem, Administrators, and the exact configured user SID. Enrollment tokens, TLS keys, WireGuard keys, and managed mihomo subscription URLs never cross that IPC boundary, and the service replaces inherited ACLs on secret files with a LocalSystem/Administrators-only DACL before reading them. For ZTNA connections, the signed-in renderer requests a five-minute one-time access grant and passes it once through the protected pipe; the token is never persisted, logged, or returned in endpoint status.
+Hosted Windows packages can set `SOHA_HOSTED_ALLOCATOR_URL` during the release build. The App opens its login screen while the service resolves the eight-character device alias. The LocalSystem service keeps the allocation credential and assigned alias in DPAPI-protected machine state under `%ProgramData%\OpenSohaHostedAlias`. The App receives the alias over a machine-local pipe and checks that the pipe belongs to the installed service. A different Windows user and an App upgrade reuse the same assignment. An enterprise server preset or user override takes precedence.
 
-Install WireGuard for Windows first. Provision `%ProgramData%\OpenSoha\Soha\service.json`, its CA/client certificate files, and the one-time enrollment token as administrator or through MDM. [`configs/windows-network-service.example.json`](configs/windows-network-service.example.json) documents the strict configuration shape. The control certificate URI SAN must be `spiffe://opensoha.local/network-control/endpoint/<runtimeId>`; ingest uses a separate certificate with `spiffe://opensoha.local/network-ingest/endpoint/<runtimeId>`.
 
-For managed mihomo, run mihomo separately with its external controller bound to the exact loopback URL in `service.json`, and place the matching controller secret in the protected state directory. The service advertises the `mihomo` capability only when both values are valid. Soha applies a proxy-only configuration: mihomo does not own TUN, the default route, system DNS, or WireGuard routes. `app_subscription` remains user-selected and observable; Soha does not treat it as an authorization boundary.
+The machine-wide installer includes `soha-app-service.exe`, WireGuard's Go runtime with Wintun, and mihomo. The service owns the endpoint private key, split routes, DNS, lease renewal, and cleanup. On a new installation it starts in `awaiting_enrollment` and accepts status requests over `\\.\pipe\OpenSoha.Soha.NetworkService`. After provisioning, the pipe grants access to LocalSystem, Administrators, and the configured user SID. Enrollment tokens, TLS keys, WireGuard keys, and managed mihomo subscription URLs never cross that IPC boundary, and the service replaces inherited ACLs on secret files with a LocalSystem/Administrators-only DACL before reading them. For ZTNA connections, the signed-in renderer requests a five-minute one-time access grant and passes it once through the protected pipe; the token is never persisted, logged, or returned in endpoint status.
 
-After provisioning, rerun the installed service binary with `install`. It validates the whole configuration, switches `SohaNetworkService` to delayed automatic start, and starts it. Endpoint private keys and WireGuard `.conf.dpapi` state remain under the protected state directory and are DPAPI-bound to LocalSystem. Endpoint routes provide reachability only: the gateway's deny-first firewall remains the authorization boundary and a broad `NetworkLease` cannot override `ProtectedSet`. Removing the App unregisters the service but intentionally preserves `%ProgramData%\OpenSoha\Soha` for administrator-controlled recovery or removal.
+Provision `%ProgramData%\OpenSoha\Soha\service.json`, its CA/client certificate files, and the one-time enrollment token as administrator or through MDM. Protect the configuration file and its parent directories so only administrators and LocalSystem can modify them. [`configs/windows-network-service.example.json`](configs/windows-network-service.example.json) documents the strict configuration shape. The control certificate URI SAN must be `spiffe://opensoha.local/network-control/endpoint/<runtimeId>`; ingest uses a separate certificate with `spiffe://opensoha.local/network-ingest/endpoint/<runtimeId>`.
+
+The service can use the packaged mihomo and generate its controller credential in the protected state directory. To keep using an administrator-managed external mihomo, set its loopback controller URL and matching secret file in `service.json`. Soha applies a proxy-only configuration: mihomo does not own TUN, the default route, system DNS, or WireGuard routes. `app_subscription` remains user-selected and observable; Soha does not treat it as an authorization boundary.
+
+After provisioning, run the executable registered for `SohaNetworkService` with the `install` argument as administrator. The command validates the configuration and restarts a waiting service in enrolled mode. Endpoint private keys remain DPAPI-bound to LocalSystem. Endpoint routes provide reachability only: the gateway's deny-first firewall remains the authorization boundary and a broad `NetworkLease` cannot override `ProtectedSet`. Removing the App unregisters the service but intentionally preserves `%ProgramData%\OpenSoha\Soha` for administrator-controlled recovery or removal.
 
 ## macOS Endpoint Network Service
 
-The macOS bundle includes `Contents/Library/Helpers/soha-app-service`. It uses the existing WireGuard Go runtime with a native utun interface, IPv4 split routes, and temporary SystemConfiguration DNS settings. It does not require the WireGuard desktop application. This is a launchd service for administrator-provisioned installations; a signed Network Extension distribution remains a separate delivery path.
+On macOS 13 or later, install the Developer ID-signed bundle as `/Applications/soha-app.app`.
+Choose **Enable network service** in Soha and approve the background item in System Settings.
+The service binds the initial console desktop and stays assigned to that UID. Sign in to enroll.
+Use **Disable network service** in Soha before removing the bundle. The signed App asks the running
+helper to clean up its owned admission profiles locally before macOS unregisters the service.
+The helper remains registered if cleanup needs recovery. Keep the app at the same path when upgrading
+so the daemon can continue using the protected machine state.
+
+The bundle includes `Contents/Library/Helpers/soha-app-service`. It uses the existing WireGuard Go
+runtime with a native utun interface, IPv4 split routes, and temporary SystemConfiguration DNS
+settings. Existing administrator-provisioned launchd installations use the provisioning path below.
 
 Build with `wails3 task darwin:package` on macOS. Provision `service.json` and its TLS files under `/var/db/opensoha/network-service`, using `allowedUserUid` instead of the Windows SID and leaving `wireGuardExecutable` empty. Config and credential files must be root-owned, with no writable or symlink parents. The service uses separate control/ingest mTLS identities as described above. Private keys remain in the root-only state directory; they are not Keychain-encrypted.
 

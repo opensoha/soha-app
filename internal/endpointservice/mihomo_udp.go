@@ -253,6 +253,11 @@ func (g *mihomoEgress) resolveNodeDestination(ctx context.Context, scope *proxyt
 	if err != nil {
 		return deny()
 	}
+	if g.splitDNS != nil && g.splitDNS.hasDynamicAddress(address) {
+		// Guarded UDP backends are fixed to an external or physical exit.
+		// DNS-tagged destinations use the more specific kernel VPN route.
+		return deny()
+	}
 	policy := g.policy.Load()
 	if policy == nil || !direct && (nodeID == "" || !policy.Allowed[nodeID]) {
 		return deny()

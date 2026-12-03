@@ -27,6 +27,7 @@ const mihomoGuardDirectName = "soha-egress-direct"
 
 type mihomoEgress struct {
 	nativeGuard               guardedEgress
+	splitDNS                  *splitDNSCoordinator
 	shadow                    *nativeShadowLedger
 	policy                    atomic.Pointer[gatePolicy]
 	connectionsMu             sync.Mutex
@@ -90,7 +91,7 @@ func (controller *MihomoController) prepareEgress(configuration *MihomoConfigura
 	if configuration.NativePlan != nil {
 		configuration.NativePlan.ProbeHost = gate.probeHost
 	}
-	gate.nativeGuard = configuration.Egress
+	gate.nativeGuard, gate.splitDNS = configuration.Egress, configuration.splitDNSState
 	gate.until.Store(configuration.EnforcementUntil.UnixNano())
 	gate.refreshProjection(configuration.Projection)
 	gate.updatePolicy(*configuration)
@@ -125,6 +126,14 @@ func (controller *MihomoController) prepareEgress(configuration *MihomoConfigura
 		address, err := scope.Resolve(ctx, host)
 		if err != nil {
 			return nil, err
+		}
+		if gate.splitDNS != nil && gate.splitDNS.hasDynamicAddress(address) {
+			// The answer and its host route are installed together. A
+			// public node must never receive a destination leased to VPN.
+			if user != "direct" {
+				return nil, errors.New("destination belongs to an active VPN DNS route")
+			}
+			return nativeDial(*configuration, ctx, "tcp", net.JoinHostPort(address.String(), port))
 		}
 		nodeID := ""
 		for _, id := range configurationNodeIDs(*configuration) {

@@ -1,137 +1,192 @@
 Unicode true
+ManifestDPIAware true
+SetCompressor /SOLID lzma
 
-####
-## Please note: Template replacements don't work in this file. They are provided with default defines like
-## mentioned underneath.
-## If the keyword is not defined, "wails_tools.nsh" will populate them.
-## If they are defined here, "wails_tools.nsh" will not touch them. This allows you to use this project.nsi manually
-## from outside of Wails for debugging and development of the installer.
-## 
-## For development first make a wails nsis build to populate the "wails_tools.nsh":
-## > wails build --target windows/amd64 --nsis
-## Then you can call makensis on this file with specifying the path to your binary:
-## For a AMD64 only installer:
-## > makensis -DARG_WAILS_AMD64_BINARY=..\..\bin\app.exe
-## For a ARM64 only installer:
-## > makensis -DARG_WAILS_ARM64_BINARY=..\..\bin\app.exe
-## For a installer with both architectures:
-## > makensis -DARG_WAILS_AMD64_BINARY=..\..\bin\app-amd64.exe -DARG_WAILS_ARM64_BINARY=..\..\bin\app-arm64.exe
-####
-## The following information is taken from the wails_tools.nsh file, but they can be overwritten here.
-####
-## !define INFO_PROJECTNAME    "my-project" # Default "soha-app"
-## !define INFO_COMPANYNAME    "My Company" # Default "OpenSoha"
-## !define INFO_PRODUCTNAME    "My Product Name" # Default "Soha"
-## !define INFO_PRODUCTVERSION "1.0.0"     # Default "0.2.0"
-## !define INFO_COPYRIGHT      "(c) Now, My Company" # Default "© 2026, My Company"
-###
-## !define PRODUCT_EXECUTABLE  "Application.exe"      # Default "${INFO_PROJECTNAME}.exe"
-## !define UNINST_KEY_NAME     "UninstKeyInRegistry"  # Default "${INFO_COMPANYNAME}${INFO_PRODUCTNAME}"
-####
-## !define REQUEST_EXECUTION_LEVEL "admin"            # Default "admin"  see also https://nsis.sourceforge.io/Docs/Chapter4.html
-## !define WAILS_INSTALL_SCOPE     "user"             # Default "machine" - set to "user" for per-user install ($LOCALAPPDATA) without UAC prompt
-####
-## Include the wails tools
-####
+!include "MUI2.nsh"
 !include "wails_tools.nsh"
 
-!ifndef ARG_SOHA_SERVICE_BINARY
-    !error "ARG_SOHA_SERVICE_BINARY must point to soha-app-service.exe"
+!ifndef ARG_SOHA_PAYLOAD
+    !error "Prepare and verify the Soha payload with package_nsis.py"
 !endif
-
-# The version information for this two must consist of 4 parts
-VIProductVersion "${INFO_PRODUCTVERSION}.0"
-VIFileVersion    "${INFO_PRODUCTVERSION}.0"
-
-VIAddVersionKey "CompanyName"     "${INFO_COMPANYNAME}"
-VIAddVersionKey "FileDescription" "${INFO_PRODUCTNAME} Installer"
-VIAddVersionKey "ProductVersion"  "${INFO_PRODUCTVERSION}"
-VIAddVersionKey "FileVersion"     "${INFO_PRODUCTVERSION}"
-VIAddVersionKey "LegalCopyright"  "${INFO_COPYRIGHT}"
-VIAddVersionKey "ProductName"     "${INFO_PRODUCTNAME}"
-
-# Enable HiDPI support. https://nsis.sourceforge.io/Reference/ManifestDPIAware
-ManifestDPIAware true
-
-!include "MUI.nsh"
+!ifndef ARG_SOHA_BINARY_DIR
+    !error "Missing Soha output directory"
+!endif
+!if "${WAILS_INSTALL_SCOPE}" != "machine"
+    !error "Soha endpoint networking requires machine installation"
+!endif
 
 !define MUI_ICON "..\icon.ico"
 !define MUI_UNICON "..\icon.ico"
-# !define MUI_WELCOMEFINISHPAGE_BITMAP "resources\leftimage.bmp" #Include this to add a bitmap on the left side of the Welcome Page. Must be a size of 164x314
-!define MUI_FINISHPAGE_NOAUTOCLOSE # Wait on the INSTFILES page so the user can take a look into the details of the installation steps
-!define MUI_ABORTWARNING # This will warn the user if they exit from the installer.
+!define MUI_ABORTWARNING
 
-!insertmacro MUI_PAGE_WELCOME # Welcome to the installer page.
-# !insertmacro MUI_PAGE_LICENSE "resources\eula.txt" # Adds a EULA page to the installer
-!insertmacro MUI_PAGE_DIRECTORY # In which folder install page.
-!insertmacro MUI_PAGE_INSTFILES # Installing page.
-!insertmacro MUI_PAGE_FINISH # Finished installation page.
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_INSTFILES
 
-!insertmacro MUI_UNPAGE_INSTFILES # Uninstalling page
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "SimpChinese"
 
-!insertmacro MUI_LANGUAGE "English" # Set the Language of the installer
-
-## The following two statements can be used to sign the installer and the uninstaller. The path to the binaries are provided in %1
-#!uninstfinalize 'signtool --file "%1"'
-#!finalize 'signtool --file "%1"'
+LangString SetupFailed ${LANG_ENGLISH} "Soha could not complete setup. Review the installation log and run setup again."
+LangString SetupFailed ${LANG_SIMPCHINESE} "Soha 安装未完成。请查看安装日志后重新运行安装程序。"
+LangString RemovalFailed ${LANG_ENGLISH} "Soha could not complete removal. Review the installation log and run the uninstaller again."
+LangString RemovalFailed ${LANG_SIMPCHINESE} "Soha 卸载未完成。请查看日志后重新运行卸载程序。"
+LangString InvalidServer ${LANG_ENGLISH} "/SERVER requires a valid HTTP or HTTPS server origin."
+LangString InvalidServer ${LANG_SIMPCHINESE} "/SERVER 需要有效的 HTTP 或 HTTPS 服务器地址。"
 
 Name "${INFO_PRODUCTNAME}"
-OutFile "..\..\..\bin\${INFO_PROJECTNAME}-${ARCH}-installer.exe" # Name of the installer's file.
-!if "${WAILS_INSTALL_SCOPE}" == "user"
-    InstallDir "$LOCALAPPDATA\Programs\${INFO_PRODUCTNAME}"
-!else
-    InstallDir "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
-!endif
-ShowInstDetails show # This will always show the installation details.
+OutFile "${ARG_SOHA_BINARY_DIR}/${INFO_PROJECTNAME}-${ARCH}-installer.exe"
+InstallDir "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
+ShowInstDetails show
+ShowUninstDetails show
+
+Var Stage
+Var Server
+Var Active
+
+!macro LockSetup FailureMessage
+    ; Keep the NSIS shell integration and the SCM switch in one writer.
+    System::Call 'kernel32::CreateMutexW(p 0, i 1, w "Global\OpenSoha.Soha.Setup") p .r0 ?e'
+    Pop $1
+    ${If} $0 P= 0
+    ${OrIf} $1 = 183
+        SetErrorLevel 1
+        Abort "${FailureMessage}"
+    ${EndIf}
+    ; The process retains the mutex handle until NSIS finishes or exits.
+!macroend
 
 Function .onInit
-   !insertmacro wails.checkArchitecture
+    !insertmacro wails.checkArchitecture
+    ; The SCM helper and the installer share the same protected machine root.
+    StrCpy $INSTDIR "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
+    System::Call 'kernel32::GetUserDefaultUILanguage() i .r0'
+    ${If} $0 = 2052
+    ${OrIf} $0 = 4100
+        StrCpy $LANGUAGE ${LANG_SIMPCHINESE}
+    ${EndIf}
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} "$0" "/SERVER=" $Server
+    IfErrors no_server_option
+    StrCmp $Server "" 0 no_server_option
+    SetErrorLevel 2
+    Abort "$(InvalidServer)"
+no_server_option:
+FunctionEnd
+
+Function CreatePrivateStage
+    ClearErrors
+    GetTempFileName $Stage "$PROGRAMFILES64"
+    IfErrors stage_failed
+    Delete "$Stage"
+    ; NSIS is a 32-bit process. Supply a non-inheritable SECURITY_ATTRIBUTES
+    ; containing a protected administrative DACL at creation time.
+    System::Call 'advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", i 1, *p .r2, p 0) i .r0'
+    StrCmp $0 0 stage_failed
+    System::Call '*(i 12, p r2, i 0) p .r3'
+    System::Call 'kernel32::CreateDirectoryW(w "$Stage", p r3) i .r0'
+    System::Free $3
+    System::Call 'kernel32::LocalFree(p r2) p'
+    StrCmp $0 0 stage_failed
+    ; NSIS creates payload files with the token's default owner. Select the
+    ; built-in Administrators SID before extracting executable files.
+    System::Call 'advapi32::OpenProcessToken(p -1, i 0x0080, *p .r4) i .r0'
+    StrCmp $0 0 stage_failed
+    System::Call 'advapi32::ConvertStringSidToSidW(w "S-1-5-32-544", *p .r2) i .r0'
+    StrCmp $0 0 close_token
+    System::Call '*(p r2) p .r3'
+    System::Call 'advapi32::SetTokenInformation(p r4, i 4, p r3, i 4) i .r0'
+    System::Free $3
+    System::Call 'kernel32::LocalFree(p r2) p'
+close_token:
+    System::Call 'kernel32::CloseHandle(p r4) i'
+    StrCmp $0 0 stage_failed
+    Return
+stage_failed:
+    SetErrorLevel 1
+    Abort "$(SetupFailed)"
+FunctionEnd
+
+Function RemovePrivateStage
+    SetOutPath "$PROGRAMFILES64"
+    Delete "$Stage\${PRODUCT_EXECUTABLE}"
+    Delete "$Stage\soha-app-service.exe"
+    Delete "$Stage\soha-app-installer.exe"
+    Delete "$Stage\wintun.dll"
+    Delete "$Stage\network-components.json"
+    Delete "$Stage\payload.json"
+    Delete "$Stage\mihomo\mihomo.exe"
+    Delete "$Stage\third-party\NOTICE.txt"
+    Delete "$Stage\third-party\Wintun-LICENSE.txt"
+    Delete "$Stage\third-party\mihomo-LICENSE.txt"
+    Delete "$Stage\third-party\mihomo-source.tar.gz"
+    RMDir "$Stage\mihomo"
+    RMDir "$Stage\third-party"
+    RMDir "$Stage"
 FunctionEnd
 
 Section
+    !insertmacro LockSetup "$(SetupFailed)"
     !insertmacro wails.setShellContext
-
     !insertmacro wails.webview2runtime
 
-    InitPluginsDir
-    SetOutPath $PLUGINSDIR
-    File "/oname=soha-channel-preflight.exe" "${ARG_SOHA_SERVICE_BINARY}"
-    ExecWait '"$PLUGINSDIR\soha-channel-preflight.exe" channel-removal-check' $0
-    IntCmp $0 0 native_release_checked
-    Abort "Release native channel controls and confirm cleanup before upgrading. Exit code $0"
-native_release_checked:
-    SetOutPath $INSTDIR
-    
+    Call CreatePrivateStage
+    SetOutPath "$Stage"
     !insertmacro wails.files
-    File "/oname=soha-app-service.exe" "${ARG_SOHA_SERVICE_BINARY}"
+    File "${ARG_SOHA_PAYLOAD}/soha-app-service.exe"
+    File "${ARG_SOHA_PAYLOAD}/soha-app-installer.exe"
+    File "${ARG_SOHA_PAYLOAD}/wintun.dll"
+    File "${ARG_SOHA_PAYLOAD}/network-components.json"
+    File "${ARG_SOHA_PAYLOAD}/payload.json"
+    SetOutPath "$Stage\mihomo"
+    File "${ARG_SOHA_PAYLOAD}/mihomo/mihomo.exe"
+    SetOutPath "$Stage\third-party"
+    File "${ARG_SOHA_PAYLOAD}/third-party/NOTICE.txt"
+    File "${ARG_SOHA_PAYLOAD}/third-party/Wintun-LICENSE.txt"
+    File "${ARG_SOHA_PAYLOAD}/third-party/mihomo-LICENSE.txt"
+    File "${ARG_SOHA_PAYLOAD}/third-party/mihomo-source.tar.gz"
+    SetOutPath "$Stage"
 
-    ExecWait '"$INSTDIR\soha-app-service.exe" install' $0
-    IntCmp $0 0 service_installed
-    Abort "Soha Network Service registration failed with exit code $0"
-service_installed:
-
-    CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
-    CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
-
+    StrCpy $1 ""
+    StrCmp $Server "" start_helper
+    StrCpy $1 '$\"$Server$\"'
+start_helper:
+    nsExec::ExecToStack /OEM '"$Stage\soha-app-installer.exe" install $1'
+    Pop $0
+    Pop $Active
+    Call RemovePrivateStage
+    StrCmp $0 "0" service_ready
+    DetailPrint "$Active"
+    SetErrorLevel 1
+    Abort "$(SetupFailed)"
+service_ready:
+    StrCpy $Active "$INSTDIR\versions\$Active"
+    SetOutPath "$Active"
+    CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$Active\${PRODUCT_EXECUTABLE}"
+    CreateShortcut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$Active\${PRODUCT_EXECUTABLE}"
     !insertmacro wails.associateFiles
     !insertmacro wails.associateCustomProtocols
-    
+
     !insertmacro wails.writeUninstaller
+    SetRegView 64
+    WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" "$Active\${PRODUCT_EXECUTABLE}"
+    WriteRegStr HKLM "${UNINST_KEY}" "InstallLocation" "$Active"
 SectionEnd
 
-Section "uninstall" 
+Section "uninstall"
+    !insertmacro LockSetup "$(RemovalFailed)"
     !insertmacro wails.setShellContext
-
-    IfFileExists "$INSTDIR\soha-app-service.exe" 0 service_removed
-    ExecWait '"$INSTDIR\soha-app-service.exe" uninstall' $0
-    IntCmp $0 0 service_removed
-    Abort "Soha Network Service removal failed with exit code $0"
+    StrCpy $INSTDIR "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
+    nsExec::ExecToStack /OEM '"$INSTDIR\soha-app-installer.exe" uninstall'
+    Pop $0
+    Pop $1
+    StrCmp $0 "0" service_removed
+    DetailPrint "$1"
+    SetErrorLevel 1
+    Abort "$(RemovalFailed)"
 service_removed:
-
-    RMDir /r "$AppData\${PRODUCT_EXECUTABLE}" # Remove the WebView2 DataPath
-
-    RMDir /r $INSTDIR
-
+    SetOutPath "$PROGRAMFILES64"
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
 
@@ -139,4 +194,9 @@ service_removed:
     !insertmacro wails.unassociateCustomProtocols
 
     !insertmacro wails.deleteUninstaller
+    Delete "$INSTDIR\soha-app-installer.exe"
+    Delete "$INSTDIR\.install-state\transaction.lock"
+    Delete "$INSTDIR\.install-state\recovery-service.exe"
+    RMDir "$INSTDIR\.install-state"
+    RMDir "$INSTDIR"
 SectionEnd

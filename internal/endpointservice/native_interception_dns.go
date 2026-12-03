@@ -21,32 +21,77 @@ type nativeDNSProxy struct {
 	replyOnce sync.Once
 	replyGate chan struct{}
 
-	leaseMu sync.RWMutex
-	forward bool
-	scopes  []nativeResolverScope
-	records []DNSRecord
-	dial    func(context.Context, string, netip.AddrPort) (net.Conn, error)
-	tcp     net.Listener
-	udp     *net.UDPConn
-	sem     chan struct{}
-	cancel  context.CancelFunc
-	workers sync.WaitGroup
-	until   time.Time
+	leaseMu  sync.RWMutex
+	forward  bool
+	splitDNS *splitDNSCoordinator
+	scopes   []nativeResolverScope
+	records  []DNSRecord
+	dial     func(context.Context, string, netip.AddrPort) (net.Conn, error)
+	tcp      net.Listener
+	udp      nativeDNSPacketConn
+	sem      chan struct{}
+	cancel   context.CancelFunc
+	workers  sync.WaitGroup
+	until    time.Time
 }
 
-func startNativeDNS(scopes []nativeResolverScope, records []DNSRecord, until time.Time, dial func(context.Context, string, netip.AddrPort) (net.Conn, error)) (*nativeDNSProxy, error) {
-	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
+type nativeDNSPacketConn interface {
+	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
+	SetWriteDeadline(time.Time) error
+	Close() error
+}
+
+type nativeDNSListeners struct {
+	tcp func(string, string) (net.Listener, error)
+	udp func(string, *net.UDPAddr) (nativeDNSPacketConn, error)
+}
+
+var systemNativeDNSListeners = nativeDNSListeners{
+	tcp: net.Listen,
+	udp: func(network string, local *net.UDPAddr) (nativeDNSPacketConn, error) {
+		conn, err := net.ListenUDP(network, local)
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
+	},
+}
+
+func startNativeDNS(scopes []nativeResolverScope, records []DNSRecord, until time.Time, dial func(context.Context, string, netip.AddrPort) (net.Conn, error), split ...*splitDNSCoordinator) (*nativeDNSProxy, error) {
+	return systemNativeDNSListeners.start(scopes, records, until, dial, split...)
+}
+
+func (s nativeDNSListeners) start(scopes []nativeResolverScope, records []DNSRecord, until time.Time, dial func(context.Context, string, netip.AddrPort) (net.Conn, error), split ...*splitDNSCoordinator) (*nativeDNSProxy, error) {
+	tcp, err := s.tcp("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
 	endpoint := tcp.Addr().(*net.TCPAddr).AddrPort()
-	udp, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(endpoint))
+	udp, err := s.udp("udp4", net.UDPAddrFromAddrPort(endpoint))
 	if err != nil {
 		tcp.Close()
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &nativeDNSProxy{scopes: scopes, records: records, until: until, dial: dial, tcp: tcp, udp: udp, sem: make(chan struct{}, 64), cancel: cancel}
+	if len(split) > 0 && split[0] != nil {
+		p.splitDNS = split[0]
+		p.workers.Go(func() {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					expireCtx, cancel := context.WithTimeout(ctx, time.Second)
+					_ = p.splitDNS.expire(expireCtx, false)
+					cancel()
+				}
+			}
+		})
+	}
 	p.workers.Add(2)
 	go p.serveUDP(ctx)
 	go p.serveTCP(ctx)
@@ -282,6 +327,11 @@ func (p *nativeDNSProxy) exchange(ctx context.Context, raw []byte) ([]byte, erro
 		return p.query(ctx, "udp", netip.MustParseAddrPort("127.0.0.1:53"), canonical, m)
 	}
 	host, _ := nativeDNSName(m.Questions[0].Name.String())
+	if p.splitDNS != nil {
+		if rule := p.splitDNS.match(host); rule != nil {
+			return p.exchangeVPN(ctx, m, rule)
+		}
+	}
 	q := m.Questions[0]
 	for _, r := range records {
 		if strings.EqualFold(strings.TrimSuffix(r.Hostname, "."), host) {
@@ -535,4 +585,37 @@ func (p *nativeDNSProxy) quiesce(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (p *nativeDNSProxy) exchangeVPN(ctx context.Context, message dnsmessage.Message, rule *SplitDNSRule) ([]byte, error) {
+	original := message.ID
+	var token [2]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return nil, err
+	}
+	message.ID = binary.BigEndian.Uint16(token[:])
+	query, err := message.Pack()
+	if err != nil {
+		return nil, err
+	}
+	for _, server := range rule.Nameservers {
+		ip := netip.MustParseAddr(server)
+		reply, err := p.query(ctx, "udp", netip.AddrPortFrom(ip, 53), query, message)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		var answer dnsmessage.Message
+		if err := answer.Unpack(reply); err != nil {
+			return nil, err
+		}
+		if err := p.splitDNS.rewrite(ctx, rule, &answer); err != nil {
+			return nil, err
+		}
+		answer.ID = original
+		return answer.Pack()
+	}
+	return nil, errors.New("VPN DNS resolvers unavailable")
 }

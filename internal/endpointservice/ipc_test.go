@@ -3,6 +3,7 @@ package endpointservice
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -50,4 +51,28 @@ func ipcRoundTrip(t *testing.T, manager *Manager, request string) IPCResponse {
 	_ = client.Close()
 	<-done
 	return response
+}
+
+func TestBootstrapIPCReportsStateAndRejectsNetworkOperations(t *testing.T) {
+	t.Parallel()
+	exchange := func(action string) (Status, error) {
+		server, client := net.Pipe()
+		defer client.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		go serveIPCConnection(ctx, server, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		return exchangeIPCStatus(ctx, client, IPCRequest{Action: action})
+	}
+
+	status, err := exchange("status")
+	if err != nil || status.State != StateAwaitingEnrollment || status.RuntimeID != "" {
+		t.Fatalf("unexpected bootstrap status: %#v, %v", status, err)
+	}
+	for _, action := range []string{"disconnect", "mihomo_status", "admission_status", "enroll_begin"} {
+		_, err := exchange(action)
+		var ipcErr *IPCError
+		if !errors.As(err, &ipcErr) || ipcErr.Code != "endpoint_not_enrolled" {
+			t.Errorf("%s: unexpected bootstrap error: %v", action, err)
+		}
+	}
 }

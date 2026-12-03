@@ -38,6 +38,7 @@ import { MeshCompanion } from '@/mesh-companion'
 import {
   checkServer,
   clearHostSession,
+  endpointOnboarding,
   getHostState,
   getUpdateStatus,
   installUpdate,
@@ -130,6 +131,18 @@ function StartupPage() {
         const host = await getHostState()
         if (!active) return
         setHost(host)
+        if (
+          host.configurationSource === 'hosted' &&
+          host.hostedAllocation?.status !== 'resolved'
+        ) {
+          setConnection({
+            status: 'unconfigured',
+            serverUrl: host.serverUrl,
+            code: 'hosted_alias_unassigned',
+          })
+          navigate('/login', { replace: true })
+          return
+        }
         setConnection({ status: 'checking', serverUrl: host.serverUrl })
         const checked = await checkServer(host.serverUrl)
         if (!active) return
@@ -138,7 +151,7 @@ function StartupPage() {
           : checked
         setConnection(connection)
         if (connection.status !== 'online') {
-          navigate('/connect', { replace: true })
+          navigate('/login', { replace: true })
           return
         }
         serverOnline = true
@@ -164,7 +177,7 @@ function StartupPage() {
           setFailed(true)
           return
         }
-        navigate('/connect', { replace: true })
+        navigate('/login', { replace: true })
       }
     }
     void start()
@@ -252,24 +265,61 @@ function DesktopShell() {
     refetchInterval: 60_000,
     retry: false,
   })
+  const nativeOnboardingSupported = ['windows', 'darwin', 'linux'].includes(host?.app.platform ?? '')
   const deviceRegistration = useQuery({
     queryKey: ['endpoint-device-registration', host?.serverUrl, host?.app.deviceId, session?.user.userId],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const deviceId = host!.app.deviceId!
       const hostname = host!.app.hostname || ''
-      await registerEndpointDevice(deviceId, {
+      const registration = {
         name: hostname || `${host!.app.name} ${host!.app.platform}`,
         ...(hostname ? { hostname } : {}),
         platform: host!.app.platform,
         ...(host!.app.deviceType ? { deviceType: host!.app.deviceType } : {}),
         ...(host!.app.reportedFacts ? { reportedFacts: host!.app.reportedFacts } : {}),
-      })
+      }
+      try {
+        await registerEndpointDevice(deviceId, registration)
+      } catch (error) {
+        if (!nativeOnboardingSupported || !session?.accessToken || !(error instanceof ApiError) || error.status !== 409) {
+          throw error
+        }
+        const handoff = await endpointOnboarding('handoff', session.accessToken, signal)
+        if (handoff.state !== 'working') throw error
+        await registerEndpointDevice(deviceId, registration)
+      }
       return deviceId
     },
     enabled: Boolean(host?.app.deviceId && session?.user.userId),
     staleTime: Infinity,
     retry: 1,
   })
+  const enrollmentKey = ['endpoint-onboarding', host?.serverUrl, host?.app.deviceId, session?.user.userId]
+  const onboarding = useQuery({
+    queryKey: enrollmentKey,
+    queryFn: ({ signal }) => endpointOnboarding('sync', session!.accessToken, signal),
+    enabled: nativeOnboardingSupported && deviceRegistration.isSuccess && Boolean(session?.accessToken),
+    retry: false,
+    refetchInterval: (query) => ['removed', 'expired', 'rejected', 'conflict', 'revoked'].includes(query.state.data?.state || '') ? false : 15_000,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: false,
+  })
+  const changeOnboarding = useMutation({
+    mutationFn: async (action: 'remove' | 'restart') => {
+      await queryClient.cancelQueries({ queryKey: enrollmentKey })
+      return endpointOnboarding(action, session!.accessToken)
+    },
+    onSuccess: (status) => {
+      queryClient.setQueryData(enrollmentKey, status)
+      void queryClient.invalidateQueries({ queryKey: ['network-status'] })
+    },
+  })
+  const onboardingState = onboarding.data?.state
+  useEffect(() => {
+    if (onboardingState === 'enrolled' || onboardingState === 'revoked' || onboardingState === 'removed') {
+      void queryClient.invalidateQueries({ queryKey: ['network-status'] })
+    }
+  }, [onboardingState, queryClient])
   const installMutation = useMutation({
     mutationFn: installUpdate,
     onSuccess: (status) => queryClient.setQueryData(['update-status'], status),
@@ -445,7 +495,9 @@ function DesktopShell() {
                 size="small"
                 type="primary"
               >
-                {availableUpdate.installMode === 'external' ? text.openRelease : text.installUpdate}
+                {availableUpdate.installMode === 'external'
+                  ? (availableUpdate.installerFormat ? text.downloadUpdateInstaller : text.openRelease)
+                  : text.installUpdate}
               </Button>
             ) : undefined}
             className="update-banner"
@@ -462,7 +514,8 @@ function DesktopShell() {
           {deviceRegistration.isError ? (
             <Alert className="endpoint-registration-alert" showIcon title={text.networkDeviceRegistrationFailed} type="warning" />
           ) : null}
-          <Outlet />
+          <Outlet context={{ status: onboarding.data, working: onboarding.isFetching || changeOnboarding.isPending,
+            retry: () => onboarding.refetch(), change: changeOnboarding.mutateAsync }} />
         </div>
       </main>
     </div>

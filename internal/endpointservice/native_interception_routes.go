@@ -52,7 +52,7 @@ func nativeSubtractAll(prefixes, exceptions []netip.Prefix) ([]netip.Prefix, err
 	}
 	return prefixes, nil
 }
-func nativePlanCaptures(s nativeSnapshot, wg TunnelReadback, controls []netip.Addr) ([]netip.Prefix, []netip.Prefix, error) {
+func nativePlanCaptures(s nativeSnapshot, wg TunnelReadback, controls []netip.Addr, defaults ...[]string) ([]netip.Prefix, []netip.Prefix, error) {
 	exceptions := []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")}
 	for _, raw := range wg.Routes {
 		p, err := netip.ParsePrefix(raw)
@@ -110,7 +110,7 @@ func nativePlanCaptures(s nativeSnapshot, wg TunnelReadback, controls []netip.Ad
 		if len(remaining) == 0 {
 			continue
 		}
-		if r.Interface.Kind != "physical" {
+		if r.Interface.Kind != "physical" && (len(defaults) != 1 || !slices.Contains(defaults[0], r.Destination.String())) {
 			return nil, nil, errors.New("unowned network route conflicts with native TUN")
 		}
 		for _, p := range remaining {

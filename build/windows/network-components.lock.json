@@ -1,0 +1,28 @@
+{
+  "wintun": {
+    "version": "0.14.1",
+    "url": "https://www.wintun.net/builds/wintun-0.14.1.zip",
+    "archiveSHA256": "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+    "amd64": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+    "arm64": "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80",
+    "licenseSHA256": "183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2"
+  },
+  "mihomo": {
+    "tag": "v1.19.34",
+    "sourceCommit": "0455d0d28c4526937380505153e65a843d8612e8",
+    "sourceArchiveSHA256": "db0cc4145fe4024e9c2386bd4768bf23a69c8789610d56d7243819e2f77c0cfe",
+    "amd64": {
+      "asset": "mihomo-windows-amd64-compatible",
+      "archiveSHA256": "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79",
+      "binarySHA256": "5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147",
+      "version": "Mihomo Meta v1.19.34 windows amd64 with go1.26.11 Wed Nov 11 06:53:02 UTC 2026"
+    },
+    "arm64": {
+      "asset": "mihomo-windows-arm64",
+      "archiveSHA256": "076cb04a21377675bcf009b8d1dd83006ce2464aa537e37bce1faf6d3504f554",
+      "binarySHA256": "aaec9e412c6dc5103bec026c697c9447e6001a55e0151e2cce0419837d357ce5",
+      "version": "Mihomo Meta v1.19.34 windows arm64 with go1.26.11 Wed Nov 11 06:52:11 UTC 2026"
+    },
+    "licenseSHA256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  }
+}

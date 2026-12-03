@@ -5,42 +5,47 @@ package endpointservice
 import (
 	"encoding/json"
 	"errors"
-	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/windows"
 )
 
 // Upgrades and uninstall cannot silently abandon persisted native controls.
-func CheckNativeChannelRemoval(configPath string) error {
-	if _, err := os.Stat(configPath); errors.Is(err, os.ErrNotExist) {
-		marker, markerErr := nativeChannelMarkerPath()
-		if markerErr != nil {
-			return markerErr
-		}
-		if _, stateErr := os.Stat(marker); !errors.Is(stateErr, os.ErrNotExist) {
-			return errors.New("service configuration is missing after native channel initialization; restore the protected configuration before removal")
-		}
-		return nil
-	}
-	config, err := LoadConfig(configPath)
-	if err != nil {
-		return err
+func (maintenance WindowsEndpointMaintenance) CheckNativeChannelRemoval() error {
+	if !systemIsLocalSystem() {
+		return errors.New("native channel maintenance requires LocalSystem")
 	}
 	marker, err := nativeChannelMarkerPath()
 	if err != nil {
 		return err
 	}
 	owner, err := loadNativeChannelOwner(marker)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	hasOwner := err == nil
+	if !hasOwner && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err == nil && (owner.Identity != channelIdentity(config) || owner.StateDirectory != config.StateDirectory) {
+	configs := maintenance.configs()
+	matched := false
+	for _, config := range configs {
+		owned := hasOwner && owner.Identity == channelIdentity(config) && strings.EqualFold(owner.StateDirectory, config.StateDirectory)
+		matched = matched || owned
+		if err := checkNativeChannelFiles(config, owned && owner.Accepted); err != nil {
+			return err
+		}
+	}
+	if hasOwner && !matched {
 		return errors.New("service configuration does not match native channel ownership; restore the protected configuration before removal")
 	}
+	return nil
+}
+
+func checkNativeChannelFiles(config Config, floorAccepted bool) error {
 	for _, file := range []string{"channel-floor.json", "channel-printers.json"} {
-		raw, err := readFileBounded(filepath.Join(config.StateDirectory, file), 256<<10, true)
+		raw, err := readWindowsProtectedFile(filepath.Join(config.StateDirectory, file), 256<<10)
 		if errors.Is(err, os.ErrNotExist) {
-			if file == "channel-floor.json" && owner.Accepted {
+			if file == "channel-floor.json" && floorAccepted {
 				return errors.New("accepted native channel floor is missing; restore protected state before removal")
 			}
 			continue
@@ -100,7 +105,7 @@ type nativeChannelOwner struct {
 
 func loadNativeChannelOwner(marker string) (nativeChannelOwner, error) {
 	var owner nativeChannelOwner
-	raw, err := readFileBounded(marker, 32768, true)
+	raw, err := readWindowsProtectedFile(marker, 32768)
 	if err != nil {
 		return owner, err
 	}
@@ -141,17 +146,4 @@ func registerNativeChannelOwner(config Config) error {
 	}
 	data, _ := json.Marshal(nativeChannelOwner{Version: 1, Identity: channelIdentity(config), StateDirectory: config.StateDirectory})
 	return saveProtectedState(marker, data, channelStateDescription)
-}
-func FinalizeNativeChannelRemoval(configPath string) error {
-	if err := CheckNativeChannelRemoval(configPath); err != nil {
-		return err
-	}
-	marker, err := nativeChannelMarkerPath()
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
 }

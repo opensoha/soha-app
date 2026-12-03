@@ -98,20 +98,18 @@ type darwinNativeNetwork struct {
 	}
 }
 
-var darwinProxyFields = []string{"HTTPEnable", "HTTPProxy", "HTTPPort", "HTTPSEnable", "HTTPSProxy", "HTTPSPort", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"}
+var darwinProxyFields = []string{"HTTPEnable", "HTTPProxy", "HTTPPort", "HTTPSEnable", "HTTPSProxy", "HTTPSPort", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable", "ExceptionsList"}
 
 func newNativeInterceptionPlatform(config Config, presence *UIProcessPresence) (nativePlatform, error) {
 	if config.AllowedUserUID == nil || config.UIExecutable == "" || presence == nil || presence.verify == nil {
 		return nil, errDarwinNative
 	}
-	hash := strings.TrimPrefix(config.UICodeIdentity, "cdhash:")
-	decoded, err := hex.DecodeString(hash)
-	if err != nil || hash == config.UICodeIdentity || (len(decoded) != 20 && len(decoded) != 32) || hash != strings.ToLower(hash) {
+	requirement, err := parseDarwinCodeRequirement(config.UICodeIdentity)
+	if err != nil {
 		return nil, errDarwinNative
 	}
 	p := &darwinNativePlatform{uid: *config.AllowedUserUID, presence: presence}
 	p.calls = darwinNativeCalls{peer: darwinNativePeer, console: darwinNativeConsole, interfaces: darwinNativeInterfaces, network: darwinNativeNetworkRead, read: darwinNativeSetting, cas: darwinNativeSettingCAS, routes: darwinNativeRoutes, routeWrite: darwinNativeRouteWrite, bind: darwinNativeBind, lookup: darwinNativeLookup, listener: darwinNativeListener, flushCommand: darwinNativeFlushCommand}
-	requirement := `cdhash H"` + hash + `"`
 	p.calls.code = func(token [8]uint32) error {
 		req, path := C.CString(requirement), C.CString(config.UIExecutable)
 		defer C.free(unsafe.Pointer(req))
@@ -332,7 +330,11 @@ func darwinNativeDecode(change nativeChange, raw json.RawMessage) (nativeValue, 
 		return v, nil
 	}
 	v.Proxy = &nativeProxyValue{}
-	if strings.HasSuffix(change.Field, "Enable") {
+	if change.Field == "ExceptionsList" {
+		if err := json.Unmarshal(raw, &v.Proxy.Strings); err != nil || len(v.Proxy.Strings) > 1024 {
+			return v, errDarwinNative
+		}
+	} else if strings.HasSuffix(change.Field, "Enable") {
 		var flag uint32
 		if err := json.Unmarshal(raw, &flag); err != nil || flag > 1 {
 			return v, errDarwinNative
@@ -366,6 +368,9 @@ func darwinNativeEncode(change nativeChange, v nativeValue) (json.RawMessage, er
 	}
 	if v.Proxy == nil {
 		return nil, errDarwinNative
+	}
+	if change.Field == "ExceptionsList" {
+		return json.Marshal(v.Proxy.Strings)
 	}
 	if strings.HasSuffix(change.Field, "Enable") {
 		if v.Proxy.Bool {

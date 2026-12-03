@@ -258,7 +258,7 @@ func (s *DarwinSystem) CompareNativeDNS(ctx context.Context, session nativeSessi
 		return receipt, errDarwinWGDNS
 	}
 	if s.nativeDNSDelegate != nil {
-		if !reflect.DeepEqual(s.nativeDNSDelegate.change, c) || !reflect.DeepEqual(s.nativeDNSDelegate.grant, s.expected.Readback()) || s.nativeDNSDelegate.owner != session.Owner() {
+		if !reflect.DeepEqual(s.nativeDNSDelegate.change, c) || !reflect.DeepEqual(s.nativeDNSDelegate.grant.staticReadback(), s.expected.Readback().staticReadback()) || s.nativeDNSDelegate.owner != session.Owner() {
 			return receipt, errDarwinWGDNS
 		}
 	} else if restore {

@@ -28,6 +28,9 @@ const (
 )
 
 type Config struct {
+	bundledMihomoSecret   bool
+	managedCredentials    *endpointCredentialAttempt
+	managedTransport      *managedTransportSelector
 	NativeUIServerURL     string              `json:"nativeUiServerUrl,omitempty"`
 	NativeUIUserID        string              `json:"nativeUiUserId,omitempty"`
 	MihomoProcess         MihomoProcessConfig `json:"mihomoProcess,omitempty"`
@@ -100,12 +103,11 @@ func (config Config) Validate() error {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
-	if config.AllowedUserUID == nil {
-		if err := regularFile(config.WireGuardExecutable); err != nil {
-			return fmt.Errorf("WireGuard executable: %w", err)
-		}
-	} else if config.WireGuardExecutable != "" {
-		return errors.New("macOS service uses the bundled WireGuard runtime")
+	if config.AllowedUserUID == nil && config.WireGuardExecutable != "" && !filepath.IsAbs(config.WireGuardExecutable) {
+		return errors.New("legacy WireGuard executable must be an absolute path")
+	}
+	if config.AllowedUserUID != nil && config.WireGuardExecutable != "" {
+		return errors.New("this service uses the bundled WireGuard runtime")
 	}
 	if !filepath.IsAbs(config.StateDirectory) {
 		return errors.New("endpoint state directory must be absolute")
@@ -228,6 +230,14 @@ func (config Config) MihomoControllerSecret() (string, error) {
 		return "", fmt.Errorf("read mihomo controller secret: %w", err)
 	}
 	defer clear(raw)
+	if config.bundledMihomoSecret {
+		plain, err := unprotectSecret(raw, bundledMihomoSecretDescription)
+		if err != nil {
+			return "", fmt.Errorf("read bundled mihomo controller credential: %w", err)
+		}
+		defer clear(plain)
+		raw = plain
+	}
 	secret := strings.TrimSpace(string(raw))
 	if len(secret) < 32 || len(secret) > 4096 || strings.ContainsAny(secret, "\r\n\t ") {
 		return "", errors.New("mihomo controller secret is invalid")
@@ -253,9 +263,20 @@ func mihomoOrigin(raw string) (string, int, error) {
 }
 
 func (config Config) ControlHTTPClient() (*http.Client, string, error) {
-	client, certificate, err := newMTLSClient(config.ControlCertFile, config.ControlKeyFile, config.ControlCAFile, config.ControlServerName, "network-control", config.RuntimeID)
+	var client *http.Client
+	var certificate *x509.Certificate
+	var err error
+	if material := config.managedCredentials; material != nil {
+		target := material.Bundle.Control
+		client, certificate, err = endpointMTLSClient([]byte(target.CertificatePEM), material.Keys.ControlKeyPEM, []byte(target.CAPEM), target.ServerName, "network-control", config.RuntimeID, time.Now())
+	} else {
+		client, certificate, err = newMTLSClient(config.ControlCertFile, config.ControlKeyFile, config.ControlCAFile, config.ControlServerName, "network-control", config.RuntimeID)
+	}
 	if err != nil {
 		return nil, "", err
+	}
+	if config.managedTransport != nil {
+		client.Transport = &managedEndpointTransport{selector: config.managedTransport}
 	}
 	publicKey, err := x509.MarshalPKIXPublicKey(certificate.PublicKey)
 	if err != nil {
@@ -264,9 +285,32 @@ func (config Config) ControlHTTPClient() (*http.Client, string, error) {
 	return client, strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicKey}))), nil
 }
 
+func (config Config) ManagedOnboarding() bool {
+	return config.managedCredentials != nil
+}
+
+func (config Config) ManagedCredentialExpiry() time.Time {
+	if config.managedTransport == nil {
+		return time.Time{}
+	}
+	return config.managedTransport.expiry()
+}
+
+func (config Config) ManagedCredentialsReleased() bool {
+	return config.managedTransport != nil && config.managedTransport.released.Load()
+}
+
 func (config Config) IngestHTTPClient() (*http.Client, error) {
 	if config.IngestURL == "" {
 		return nil, nil
+	}
+	if material := config.managedCredentials; material != nil {
+		target := material.Bundle.Ingest
+		client, _, err := endpointMTLSClient([]byte(target.CertificatePEM), material.Keys.IngestKeyPEM, []byte(target.CAPEM), target.ServerName, "network-ingest", config.RuntimeID, time.Now())
+		if err == nil && config.managedTransport != nil {
+			client.Transport = &managedEndpointTransport{selector: config.managedTransport, ingest: true}
+		}
+		return client, err
 	}
 	client, _, err := newMTLSClient(config.IngestCertFile, config.IngestKeyFile, config.IngestCAFile, config.IngestServerName, "network-ingest", config.RuntimeID)
 	return client, err
@@ -300,24 +344,24 @@ func newMTLSClient(certFile, keyFile, caFile, serverName, scope, runtimeID strin
 		return nil, nil, fmt.Errorf("read client key: %w", err)
 	}
 	defer clear(keyPEM)
-	certificate, err := tls.X509KeyPair(certificatePEM, keyPEM)
-	if err != nil || len(certificate.Certificate) == 0 {
-		return nil, nil, errors.New("load endpoint client certificate and key")
-	}
-	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
-	if err != nil {
-		return nil, nil, fmt.Errorf("parse endpoint client certificate: %w", err)
-	}
-	if err := validateClientIdentity(leaf.URIs, scope, runtimeID); err != nil {
-		return nil, nil, err
-	}
-	now := time.Now()
-	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
-		return nil, nil, errors.New("endpoint client certificate is not currently valid")
-	}
 	caPEM, err := readFileBounded(caFile, maxPEMBytes, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read server CA: %w", err)
+	}
+	return endpointMTLSClient(certificatePEM, keyPEM, caPEM, serverName, scope, runtimeID, time.Now())
+}
+
+func endpointMTLSClient(certificatePEM, keyPEM, caPEM []byte, serverName, scope, runtimeID string, now time.Time) (*http.Client, *x509.Certificate, error) {
+	certificate, err := tls.X509KeyPair(certificatePEM, keyPEM)
+	if err != nil || certificate.Leaf == nil {
+		return nil, nil, errors.New("load endpoint client certificate and key")
+	}
+	leaf := certificate.Leaf
+	if err := validateClientIdentity(leaf.URIs, scope, runtimeID); err != nil {
+		return nil, nil, err
+	}
+	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		return nil, nil, errors.New("endpoint client certificate is not currently valid")
 	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(caPEM) {

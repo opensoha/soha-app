@@ -10,7 +10,6 @@ int soha_verify_ui_code(int pid, const char *path, const char *requirement);
 import "C"
 
 import (
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -20,16 +19,49 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func parseDarwinCodeRequirement(identity string) (string, error) {
+	if strings.HasPrefix(identity, "cdhash:") {
+		hash := strings.TrimPrefix(identity, "cdhash:")
+		if len(hash) != 20*2 && len(hash) != 32*2 {
+			return "", errors.New("macOS code identity must contain a 40 or 64 character CodeDirectory hash")
+		}
+		for i := 0; i < len(hash); i++ {
+			if !((hash[i] >= '0' && hash[i] <= '9') || (hash[i] >= 'a' && hash[i] <= 'f')) {
+				return "", errors.New("macOS CodeDirectory hash must be lowercase hexadecimal")
+			}
+		}
+		return `cdhash H"` + hash + `"`, nil
+	}
+	if strings.HasPrefix(identity, "team:") {
+		value := strings.TrimPrefix(identity, "team:")
+		slash := strings.IndexByte(value, '/')
+		if slash != 10 || len(value) <= slash+1 {
+			return "", errors.New("macOS publisher identity must contain a 10 character team ID and bundle identifier")
+		}
+		team, bundle := value[:slash], value[slash+1:]
+		for i := 0; i < len(team); i++ {
+			if !((team[i] >= 'A' && team[i] <= 'Z') || (team[i] >= '0' && team[i] <= '9')) {
+				return "", errors.New("macOS team ID must contain only uppercase letters and digits")
+			}
+		}
+		for i := 0; i < len(bundle); i++ {
+			if !((bundle[i] >= 'A' && bundle[i] <= 'Z') || (bundle[i] >= 'a' && bundle[i] <= 'z') || (bundle[i] >= '0' && bundle[i] <= '9') || bundle[i] == '-' || bundle[i] == '.') {
+				return "", errors.New("macOS bundle identifier contains an unsupported character")
+			}
+		}
+		return `anchor apple generic and identifier "` + bundle + `" and certificate leaf[subject.OU] = "` + team + `"`, nil
+	}
+	return "", errors.New("macOS code identity must use cdhash:<hash> or team:<team-id>/<bundle-id>")
+}
+
 func NewUIProcessPresence(config Config) (*UIProcessPresence, error) {
 	if config.UIExecutable == "" && config.UICodeIdentity == "" {
 		return nil, nil
 	}
-	value := strings.TrimPrefix(config.UICodeIdentity, "cdhash:")
-	decoded, err := hex.DecodeString(value)
-	if err != nil || config.AllowedUserUID == nil || value == config.UICodeIdentity || len(decoded) != 20 && len(decoded) != 32 || value != strings.ToLower(value) {
-		return nil, errors.New("macOS UI presence requires a pinned CodeDirectory hash and desktop UID")
+	requirement, err := parseDarwinCodeRequirement(config.UICodeIdentity)
+	if err != nil || config.AllowedUserUID == nil {
+		return nil, errors.New("macOS UI presence requires a valid code identity and desktop UID")
 	}
-	requirement := `cdhash H"` + value + `"`
 	if err := verifyDarwinUICode(0, config.UIExecutable, requirement); err != nil {
 		return nil, err
 	}

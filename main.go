@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"embed"
-	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -46,7 +45,19 @@ func main() {
 	}
 	appLog.Info("application started", "component", "startup", "event", "app.started", "platform", runtime.GOOS, "arch", runtime.GOARCH)
 	config := newConfigStore(configPath)
-	serverURL, locked, source, credentialsBlocked := initialServerConfiguration(config)
+	configDir := applicationExecutableDir()
+	presetURL, presetErr := loadMachineServerPreset(configDir)
+	if presetErr != nil && !os.IsNotExist(presetErr) {
+		appLog.Warn("machine server preset ignored", "component", "startup", "event", "app.configuration.preset_ignored", "error", presetErr, "error_type", logErrorType(presetErr))
+	}
+	allocatorURL, allocatorErr := loadHostedAllocatorConfiguration(configDir)
+	if allocatorErr != nil && !os.IsNotExist(allocatorErr) {
+		appLog.Warn("hosted allocator configuration ignored", "component", "startup", "event", "app.configuration.allocator_ignored", "error", allocatorErr, "error_type", logErrorType(allocatorErr))
+	}
+	allocationContext, cancelAllocation := context.WithTimeout(context.Background(), hostedAllocationTimeout)
+	serverConfig := initialServerConfiguration(allocationContext, config, presetURL, allocatorURL, nil)
+	cancelAllocation()
+	serverURL, locked, source, credentialsBlocked := serverConfig.ServerURL, serverConfig.Locked, serverConfig.Source, serverConfig.CredentialsBlocked
 	deviceID, err := loadOrCreateDeviceID(filepath.Join(filepath.Dir(configPath), "device-id"))
 	if err != nil {
 		appLog.Error("device identity unavailable", "component", "startup", "event", "app.device.identity_unavailable", "error", err, "error_type", logErrorType(err))
@@ -84,6 +95,8 @@ func main() {
 		os.Exit(1)
 	}
 	host.credentialsBlocked.Store(credentialsBlocked)
+	host.networkDisabled = instance.networkDisabled
+	host.setServerResolution(serverConfig.PresetURL, serverConfig.HostedAllocatorURL, serverConfig.MachineAllocations, serverConfig.HostedAllocation)
 
 	catalogPath := strings.TrimSpace(os.Getenv("SOHA_APP_SOFTWARE_CATALOG"))
 	var catalog softwareCatalog
@@ -104,6 +117,13 @@ func main() {
 		networkLinkStatus:         collectNetworkLinkStatus,
 	}
 	runtimeAPI.software.downloadDir = instance.downloadDir
+	runtimeAPI.deviceID = deviceID
+	runtimeAPI.executableDir = configDir
+	runtimeAPI.downloadDir = instance.downloadDir
+	runtimeAPI.logDirectory = logDirectory
+	runtimeAPI.networkDoctorFactory = func() networkDoctorRunner {
+		return newNetworkDoctor(runtimeAPI, host)
+	}
 	host.setRuntimeAPI(wrapTask112Demo(runtimeAPI))
 
 	var window *application.WebviewWindow
@@ -227,23 +247,6 @@ func activateMainWindow(window interface {
 	window.Restore()
 	window.Show()
 	window.Focus()
-}
-
-func initialServerConfiguration(store *configStore) (serverURL string, locked bool, source string, credentialsBlocked bool) {
-	if environmentURL := strings.TrimSpace(os.Getenv("SOHA_SERVER_URL")); environmentURL != "" {
-		normalized, normalizeErr := normalizeServerURL(environmentURL)
-		config, loadErr := store.Load()
-		blocked := normalizeErr == nil && loadErr == nil && config.ServerURL == normalized && config.CredentialsBlocked
-		return environmentURL, true, "environment", blocked
-	}
-	config, err := store.Load()
-	if err == nil {
-		return config.ServerURL, false, "saved", config.CredentialsBlocked
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		appLog.Warn("saved configuration ignored", "component", "startup", "event", "app.configuration.saved_ignored", "error", err, "error_type", logErrorType(err))
-	}
-	return defaultServerURL, false, "default", false
 }
 
 func resolvedAppVersion() string {

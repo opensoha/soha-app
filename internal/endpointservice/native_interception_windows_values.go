@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -165,12 +166,12 @@ func winNativePlan(s nativeSnapshot, p nativeInterceptionPlan) ([]nativeChange, 
 			case "pac":
 				v.Text = ""
 			case "bypass":
-				v.Text = "localhost;127.0.0.1;[::1]"
+				v.Text = strings.Join(append([]string{"localhost", "127.0.0.1", "[::1]"}, p.ProxyBypass...), ";")
 			default:
 				return nil, errors.New("unknown proxy baseline")
 			}
 			c.After = nativeValue{Present: true, Proxy: &v}
-		} else if c.Kind == "dns" && p.TUN {
+		} else if c.Kind == "dns" && (p.TUN || p.LocalDNS) {
 			dnsCount++
 			servers := []netip.Addr{}
 			for _, a := range p.DNSServers {
@@ -195,10 +196,10 @@ func winNativePlan(s nativeSnapshot, p nativeInterceptionPlan) ([]nativeChange, 
 			out = append(out, c)
 		}
 	}
+	if (p.TUN || p.LocalDNS) && dnsCount == 0 {
+		return nil, errors.New("no eligible DNS interface")
+	}
 	if p.TUN {
-		if dnsCount == 0 {
-			return nil, errors.New("no eligible DNS interface")
-		}
 		if p.TUNInterface.ID == "" || p.TUNInterface.Kind != "tunnel" {
 			return nil, errors.New("owned TUN identity missing")
 		}
@@ -330,10 +331,8 @@ func winNativeSelectExit(ctx context.Context, d netip.Addr, s nativeSnapshot, wg
 					for _, raw := range wg.Routes {
 						if r.Destination.String() == raw {
 							allowed := false
-							for _, p := range wg.Peer.AllowedIPs {
-								if p == raw {
-									allowed = true
-								}
+							for _, peer := range tunnelPeers(wg.Peer, wg.Peers) {
+								allowed = allowed || slices.Contains(peer.AllowedIPs, raw)
 							}
 							if !allowed {
 								continue

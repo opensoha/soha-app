@@ -248,9 +248,9 @@ func (e *CoordinatedExecutor) tryNarrowProjection(ctx context.Context, desired C
 	}
 	old := cloneMihomoConfiguration(*e.proxyDesired)
 	next := cloneMihomoConfiguration(*desired.Mihomo)
-	next.DNSRecords = old.DNSRecords
-	next.VPNRoutes = old.VPNRoutes
-	next.VPNInterface = old.VPNInterface
+	if err := retainVPNProjection(&next, desired, old); err != nil {
+		return false, err
+	}
 	if old.BundleID == "" || old.BundleID != next.BundleID {
 		return false, nil
 	}
@@ -298,9 +298,7 @@ func (e *CoordinatedExecutor) tryNarrowProjection(ctx context.Context, desired C
 	if err := c.Verify(ctx, &native); err != nil {
 		return false, err
 	}
-	next.DNSRecords = old.DNSRecords
-	next.VPNRoutes = old.VPNRoutes
-	next.VPNInterface = old.VPNInterface
+
 	next.EnforcementUntil = projectionLease(next, desired.ValidUntil)
 	if !next.EnforcementUntil.After(now) {
 		return false, errors.New("narrow grant expired")
