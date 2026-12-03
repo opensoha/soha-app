@@ -371,7 +371,7 @@ func readAppLogRecords(path string, maxRecords, maxBytes int) ([]map[string]stri
 	if err != nil {
 		return nil, false, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	after, err := file.Stat()
 	if err != nil {
 		return nil, false, err

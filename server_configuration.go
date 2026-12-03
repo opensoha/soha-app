@@ -105,7 +105,7 @@ func (store *fileMachineAllocationStore) Load() (hostedAllocationState, error) {
 	if err != nil {
 		return hostedAllocationState{}, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	decoder := json.NewDecoder(io.LimitReader(file, maxMachineConfigurationFileSize+1))
 	decoder.DisallowUnknownFields()
 	var state hostedAllocationState
@@ -143,7 +143,7 @@ func writeProtectedFile(path string, payload []byte, mode os.FileMode) error {
 		return err
 	}
 	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
+	defer func() { _ = os.Remove(temporaryPath) }()
 	if err := temporary.Chmod(mode); err != nil {
 		_ = temporary.Close()
 		return err
@@ -310,7 +310,7 @@ func readMachineConfigurationText(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	stat, err := file.Stat()
 	if err != nil {
 		return "", err
@@ -437,10 +437,10 @@ func validAllocationCredential(value string) bool {
 		return false
 	}
 	for _, character := range value {
-		if !(character >= 'a' && character <= 'z' ||
-			character >= 'A' && character <= 'Z' ||
-			character >= '0' && character <= '9' ||
-			character == '-' || character == '_') {
+		if (character < 'a' || character > 'z') &&
+			(character < 'A' || character > 'Z') &&
+			(character < '0' || character > '9') &&
+			character != '-' && character != '_' {
 			return false
 		}
 	}
@@ -492,7 +492,7 @@ func requestHostedAlias(
 	if err != nil {
 		return "", err
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest {
 		return "", errHostedAllocatorRedirect
 	}

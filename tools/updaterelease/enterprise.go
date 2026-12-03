@@ -75,7 +75,7 @@ func buildWindowsEnterpriseBundle(directory, version, channel string, privateKey
 		return err
 	}
 	if len(payload) > maxManifestSize {
-		return errors.New("Windows installer manifest exceeds 1 MiB")
+		return errors.New("the Windows installer manifest exceeds 1 MiB")
 	}
 	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, payload)) + "\n"
 	if err := os.WriteFile(filepath.Join(directory, windowsInstallersName), payload, 0o644); err != nil {
@@ -143,41 +143,41 @@ func windowsInstallerName(version, architecture, format string) string {
 
 func validateWindowsInstallers(release windowsInstallers, version, channel string) error {
 	if release.SchemaVersion != 1 {
-		return errors.New("Windows installer manifest schemaVersion is invalid")
+		return errors.New("the Windows installer manifest schemaVersion is invalid")
 	}
 	if release.Version != version || release.Channel != channel {
-		return errors.New("Windows installer manifest version or channel does not match the release manifest")
+		return errors.New("the Windows installer manifest version or channel does not match the release manifest")
 	}
 	if err := validateVersionChannel(release.Version, release.Channel); err != nil {
 		return err
 	}
 	if len(release.Packages) != len(windowsEnterprisePackages()) {
-		return errors.New("Windows installer manifest must contain exactly four packages")
+		return errors.New("the Windows installer manifest must contain exactly four packages")
 	}
 	seen := make(map[string]bool, len(release.Packages))
 	for _, entry := range release.Packages {
 		spec, ok := windowsInstallerSpecFor(entry.Architecture, entry.Format)
 		if !ok {
-			return errors.New("Windows installer package architecture or format is invalid")
+			return errors.New("the Windows installer package architecture or format is invalid")
 		}
 		key := entry.Architecture + "/" + entry.Format
 		if seen[key] {
-			return errors.New("Windows installer manifest contains a duplicate package")
+			return errors.New("the Windows installer manifest contains a duplicate package")
 		}
 		seen[key] = true
 		if entry.SoftwareID != spec.softwareID {
-			return errors.New("Windows installer package softwareId is invalid")
+			return errors.New("the Windows installer package softwareId is invalid")
 		}
 		if entry.Name != windowsInstallerName(version, entry.Architecture, entry.Format) {
-			return errors.New("Windows installer package name or extension is invalid")
+			return errors.New("the Windows installer package name or extension is invalid")
 		}
 		if entry.Size <= 0 || entry.Size > maxArtifactSize || !validSHA256(entry.SHA256) {
-			return errors.New("Windows installer package metadata is invalid")
+			return errors.New("the Windows installer package metadata is invalid")
 		}
 	}
 	for _, spec := range windowsEnterprisePackages() {
 		if !seen[spec.architecture+"/"+spec.format] {
-			return errors.New("Windows installer manifest is missing a package")
+			return errors.New("the Windows installer manifest is missing a package")
 		}
 	}
 	return nil
@@ -208,7 +208,7 @@ func decodeWindowsInstallers(payload []byte) (windowsInstallers, error) {
 		return windowsInstallers{}, fmt.Errorf("decode Windows installer manifest: %w", err)
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return windowsInstallers{}, errors.New("Windows installer manifest contains trailing data")
+		return windowsInstallers{}, errors.New("the Windows installer manifest contains trailing data")
 	}
 	return release, nil
 }

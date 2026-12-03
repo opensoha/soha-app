@@ -80,7 +80,7 @@ func verifyLegacyRegistry(app, uninstaller string) error {
 	if err != nil {
 		return fmt.Errorf("read legacy machine installation registration: %w", err)
 	}
-	defer key.Close()
+	defer func() { _ = key.Close() }()
 	descriptor, err := windows.GetSecurityInfo(windows.Handle(key), windows.SE_REGISTRY_KEY, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
@@ -146,7 +146,7 @@ func (i installation) removeLegacyFiles() error {
 	}
 	var hashes map[string]string
 	err = json.NewDecoder(io.LimitReader(file, 4096)).Decode(&hashes)
-	file.Close()
+	_ = file.Close()
 	if err != nil {
 		return err
 	}

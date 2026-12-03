@@ -36,10 +36,10 @@ func requireWindowsStateACL(path string, directory bool) error {
 			return &os.PathError{Op: "check protected state path", Path: component, Err: err}
 		}
 		if attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			return errors.New("Windows state path contains a reparse point")
+			return errors.New("the Windows state path contains a reparse point")
 		}
 		if component == path && (attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
-			return errors.New("Windows state path has an unexpected file type")
+			return errors.New("the Windows state path has an unexpected file type")
 		}
 		if filepath.Dir(component) == component {
 			break
@@ -52,18 +52,18 @@ func requireWindowsStateACL(path string, directory bool) error {
 		return err
 	}
 	owner, _, err := descriptor.Owner()
-	if err != nil || owner == nil || !(owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)) {
-		return errors.New("Windows state owner is not LocalSystem or Administrators")
+	if err != nil || owner == nil || (!owner.IsWellKnown(windows.WinLocalSystemSid) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)) {
+		return errors.New("the Windows state owner is not LocalSystem or Administrators")
 	}
 	if directory {
 		control, _, err := descriptor.Control()
 		if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
-			return errors.New("Windows state directory DACL is not protected from inheritance")
+			return errors.New("the Windows state directory DACL is not protected from inheritance")
 		}
 	}
 	acl, _, err := descriptor.DACL()
 	if err != nil || acl == nil {
-		return errors.New("Windows state DACL is unavailable")
+		return errors.New("the Windows state DACL is unavailable")
 	}
 	var allowedSystem, allowedAdmin bool
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
@@ -72,7 +72,7 @@ func requireWindowsStateACL(path string, directory bool) error {
 			return err
 		}
 		if entry.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
-			return errors.New("Windows state DACL contains an unsupported ACE")
+			return errors.New("the Windows state DACL contains an unsupported ACE")
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&entry.SidStart))
 		switch {
@@ -81,11 +81,11 @@ func requireWindowsStateACL(path string, directory bool) error {
 		case sid.IsWellKnown(windows.WinBuiltinAdministratorsSid):
 			allowedAdmin = allowedAdmin || entry.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0
 		default:
-			return errors.New("Windows state DACL grants access outside LocalSystem and Administrators")
+			return errors.New("the Windows state DACL grants access outside LocalSystem and Administrators")
 		}
 	}
 	if !allowedSystem || !allowedAdmin {
-		return errors.New("Windows state DACL is missing a required trustee")
+		return errors.New("the Windows state DACL is missing a required trustee")
 	}
 	return nil
 }
@@ -128,7 +128,7 @@ func writeWindowsProtectedFile(path string, data []byte, overwrite bool) error {
 		return err
 	}
 	tmp := file.Name()
-	defer os.Remove(tmp)
+	defer func() { _ = os.Remove(tmp) }()
 	if err := secureSecretFile(tmp, nil); err != nil {
 		return errors.Join(err, file.Close())
 	}

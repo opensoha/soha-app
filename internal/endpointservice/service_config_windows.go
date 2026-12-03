@@ -28,7 +28,7 @@ func VerifyWindowsServiceConfig(path string) error {
 	}
 	for candidate := path; !strings.EqualFold(candidate, programData); candidate = filepath.Dir(candidate) {
 		if err := verifyEAPExecutablePath(candidate, installer); err != nil {
-			return fmt.Errorf("Windows service configuration needs a protected ProgramData location: %w", err)
+			return fmt.Errorf("the Windows service configuration needs a protected ProgramData location: %w", err)
 		}
 	}
 	return nil

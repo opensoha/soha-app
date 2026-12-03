@@ -419,7 +419,7 @@ func appendFile(t *testing.T, filePath string) {
 		t.Fatal(err)
 	}
 	if _, err := file.Write([]byte("tampered")); err != nil {
-		file.Close()
+		_ = file.Close()
 		t.Fatal(err)
 	}
 	if err := file.Close(); err != nil {

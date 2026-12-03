@@ -87,7 +87,7 @@ func writeUnixRecord(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer func() { _ = os.Remove(file.Name()) }()
 	_, writeErr := file.Write(raw)
 	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
 		return err
@@ -170,7 +170,7 @@ func CallHostedAlias(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer connection.Close()
+	defer func() { _ = connection.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
 	request := IPCRequest{Version: IPCVersion, RequestID: randomID(), Action: "hosted_alias"}

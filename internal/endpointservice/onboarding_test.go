@@ -204,7 +204,7 @@ func TestOnboardingResumesPairedEnrollmentAndRenewal(t *testing.T) {
 	}
 	s := newService()
 	conn, other := net.Pipe()
-	t.Cleanup(func() { conn.Close(); other.Close() })
+	t.Cleanup(func() { _ = conn.Close(); _ = other.Close() })
 	input := OnboardingInput{Binding: OnboardingBinding{ServerOrigin: server.URL, UserID: "owner-fixture", SessionID: "session-fixture", DeviceID: "device-fixture"}}
 	if _, err := s.handle(t.Context(), nil, OnboardingBegin, input); err == nil {
 		t.Fatal("untrusted process prepared an enrollment")

@@ -172,7 +172,7 @@ func CallHostedAlias(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
@@ -202,7 +202,7 @@ func verifyHostedAliasPipeServer(connection net.Conn) error {
 	if err != nil {
 		return err
 	}
-	defer windows.CloseServiceHandle(scm)
+	defer func() { _ = windows.CloseServiceHandle(scm) }()
 	name, err := windows.UTF16PtrFromString("SohaNetworkService")
 	if err != nil {
 		return err
@@ -211,7 +211,7 @@ func verifyHostedAliasPipeServer(connection net.Conn) error {
 	if err != nil {
 		return err
 	}
-	defer windows.CloseServiceHandle(service)
+	defer func() { _ = windows.CloseServiceHandle(service) }()
 	var status windows.SERVICE_STATUS_PROCESS
 	var required uint32
 	err = windows.QueryServiceStatusEx(service, windows.SC_STATUS_PROCESS_INFO, (*byte)(unsafe.Pointer(&status)), uint32(unsafe.Sizeof(status)), &required)

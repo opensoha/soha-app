@@ -143,7 +143,7 @@ func (system *WindowsSystem) RestoreLegacyTunnel(ctx context.Context) error {
 			if err != nil {
 				return fmt.Errorf("re-create old WireGuard registration: %w", err)
 			}
-			defer service.Close()
+			defer func() { _ = service.Close() }()
 		} else {
 			if err := setLegacyStartType(service, record.Registration.StartType); err != nil {
 				return err
@@ -257,7 +257,7 @@ func withLegacySCM(operation func(*mgr.Mgr, *mgr.Service) error) error {
 	if err != nil {
 		return fmt.Errorf("connect Windows service manager: %w", err)
 	}
-	defer manager.Disconnect()
+	defer func() { _ = manager.Disconnect() }()
 	service, err := manager.OpenService(tunnelServiceName)
 	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 		return operation(manager, nil)
@@ -265,7 +265,7 @@ func withLegacySCM(operation func(*mgr.Mgr, *mgr.Service) error) error {
 	if err != nil {
 		return fmt.Errorf("open legacy WireGuard service: %w", err)
 	}
-	defer service.Close()
+	defer func() { _ = service.Close() }()
 	return operation(manager, service)
 }
 
@@ -493,7 +493,7 @@ func (system *WindowsSystem) verifyLegacyAdapter(status svc.Status, adapter wind
 	if err != nil {
 		return fmt.Errorf("%w: query legacy service process", errWindowsLegacyForeign)
 	}
-	defer windows.CloseHandle(process)
+	defer func() { _ = windows.CloseHandle(process) }()
 	var image [32768]uint16
 	length := uint32(len(image))
 	if err := windows.QueryFullProcessImageName(process, 0, &image[0], &length); err != nil ||
@@ -511,7 +511,7 @@ func (system *WindowsSystem) verifyLegacyAdapter(status svc.Status, adapter wind
 	if err != nil {
 		return err
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	legacy, err := client.Device(endpointInterfaceName)
 	if err != nil || legacy == nil || legacy.PublicKey != key {
 		return fmt.Errorf("%w: named adapter does not have the protected endpoint key", errWindowsLegacyForeign)

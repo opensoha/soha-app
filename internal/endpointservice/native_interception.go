@@ -985,7 +985,7 @@ func (e *CoordinatedExecutor) restoreNativeWithSessionLocked(parent context.Cont
 	}
 	if n.session != nil {
 		if !keepSession {
-			n.session.Close()
+			_ = n.session.Close()
 		}
 		n.session = nil
 	}

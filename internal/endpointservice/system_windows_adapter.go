@@ -155,14 +155,14 @@ func renameWindowsAdapter(guid windows.GUID, name string) error {
 func (adapter windowsAdapter) interfaceRow(alias string) (*winipcfg.MibIfRow2, error) {
 	luid, err := winipcfg.LUIDFromGUID(&adapter.guid)
 	if err != nil || luid != adapter.luid {
-		return nil, errors.New("Wintun interface GUID or LUID changed")
+		return nil, errors.New("the Wintun interface GUID or LUID changed")
 	}
 	row, err := luid.Interface()
 	if err != nil {
 		return nil, fmt.Errorf("read Wintun interface: %w", err)
 	}
 	if !adapter.matchesInterface(row) || !strings.EqualFold(row.Alias(), alias) {
-		return nil, errors.New("Wintun interface identity or alias changed")
+		return nil, errors.New("the Wintun interface identity or alias changed")
 	}
 	return row, nil
 }
@@ -182,7 +182,7 @@ func (adapter windowsAdapter) waitForAlias(alias string) error {
 		}
 		time.Sleep(wireGuardPollPeriod)
 	}
-	return errors.New("Windows VPN alias did not converge")
+	return errors.New("the Windows VPN alias did not converge")
 }
 
 func windowsAdapterTable() ([]windows.MibIfRow2, error) {
@@ -195,7 +195,7 @@ func windowsAdapterTable() ([]windows.MibIfRow2, error) {
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
 	if table.NumEntries > 65536 {
-		return nil, errors.New("Windows interface table exceeds bound")
+		return nil, errors.New("the Windows interface table exceeds bound")
 	}
 	return slices.Clone(unsafe.Slice(&table.Table[0], table.NumEntries)), nil
 }
@@ -211,7 +211,7 @@ func waitWindowsAdapterGone(guid windows.GUID) error {
 		}
 		time.Sleep(wireGuardPollPeriod)
 	}
-	return errors.New("Windows VPN interface did not disappear after closing")
+	return errors.New("the Windows VPN interface did not disappear after closing")
 }
 
 var windowsIPFamilies = [...]winipcfg.AddressFamily{windows.AF_INET, windows.AF_INET6}
@@ -288,7 +288,7 @@ func (adapter windowsAdapter) readback(state TunnelReadback, needNativeInterface
 		return TunnelReadback{}, nativeInterface{}, err
 	}
 	if row.OperStatus != winipcfg.IfOperStatusUp {
-		return TunnelReadback{}, nativeInterface{}, errors.New("Wintun interface is not operational")
+		return TunnelReadback{}, nativeInterface{}, errors.New("the Wintun interface is not operational")
 	}
 	for _, family := range windowsIPFamilies {
 		ip, err := adapter.luid.IPInterface(family)
@@ -360,7 +360,7 @@ func (adapter windowsAdapter) readback(state TunnelReadback, needNativeInterface
 func (adapter windowsAdapter) readIPMTU(ip *winipcfg.MibIPInterfaceRow, index uint32, otherFamilyMTU int) (int, error) {
 	if ip.InterfaceLUID != adapter.luid || ip.InterfaceIndex != index || ip.NLMTU == 0 ||
 		(otherFamilyMTU != 0 && int(ip.NLMTU) != otherFamilyMTU) {
-		return 0, errors.New("Windows VPN IPv4 and IPv6 MTU or identity differ")
+		return 0, errors.New("the Windows VPN IPv4 and IPv6 MTU or identity differ")
 	}
 	return int(ip.NLMTU), nil
 }

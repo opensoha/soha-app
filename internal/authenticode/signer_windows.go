@@ -37,13 +37,13 @@ func Signer(path string) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	defer windows.CloseHandle(file)
+	defer func() { _ = windows.CloseHandle(file) }()
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(file, &info); err != nil {
 		return Identity{}, err
 	}
 	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
-		return Identity{}, errors.New("Authenticode verification requires a regular executable")
+		return Identity{}, errors.New("authenticode verification requires a regular executable")
 	}
 	input := windows.WinTrustFileInfo{
 		Size: uint32(unsafe.Sizeof(windows.WinTrustFileInfo{})), FilePath: name, File: file,

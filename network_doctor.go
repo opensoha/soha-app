@@ -46,9 +46,10 @@ func (runtimeAPI *appRuntime) handleNetworkDoctor(writer http.ResponseWriter, re
 		return
 	}
 	timeout := 45 * time.Second
-	if action == "heal" {
+	switch action {
+	case "heal":
 		timeout = 90 * time.Second
-	} else if action == "export" {
+	case "export":
 		timeout = 60 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(request.Context(), timeout)

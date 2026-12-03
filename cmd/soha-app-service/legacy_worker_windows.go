@@ -44,14 +44,14 @@ func invokeLegacyMigration(action string) (result error) {
 	if err != nil {
 		return err
 	}
-	defer manager.Disconnect()
+	defer func() { _ = manager.Disconnect() }()
 	service, err := manager.CreateService(name, executable, mgr.Config{
 		StartType: mgr.StartManual, ServiceStartName: "LocalSystem",
 	}, "legacy-worker", name)
 	if err != nil {
 		return err
 	}
-	defer service.Close()
+	defer func() { _ = service.Close() }()
 	defer func() {
 		if err := service.Delete(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
 			result = errors.Join(result, fmt.Errorf("remove Windows endpoint maintenance service: %w", err))
@@ -73,7 +73,7 @@ func invokeLegacyMigration(action string) (result error) {
 		return err
 	}
 	if status.Win32ExitCode != 0 || status.ServiceSpecificExitCode != 0 {
-		return fmt.Errorf("Windows endpoint maintenance step %s failed; see the Soha Network Service event log", action)
+		return fmt.Errorf("the Windows endpoint maintenance step %s failed; see the Soha Network Service event log", action)
 	}
 	return nil
 }

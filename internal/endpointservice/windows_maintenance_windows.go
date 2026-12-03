@@ -99,12 +99,12 @@ func WindowsInstalledServiceImage() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer manager.Disconnect()
+	defer func() { _ = manager.Disconnect() }()
 	service, err := manager.OpenService("SohaNetworkService")
 	if err != nil {
 		return "", err
 	}
-	defer service.Close()
+	defer func() { _ = service.Close() }()
 	config, err := service.Config()
 	if err != nil {
 		return "", err
@@ -160,7 +160,7 @@ func rememberWindowsManagedRuntime(root string, owner windowsRuntimeOwnership) e
 	old, err := readWindowsRuntimeOwnership(path, owner.Publisher)
 	if err == nil {
 		if old.SID != owner.SID || old.RuntimeID != owner.RuntimeID || !sameOnboardingOwner(old.Binding, owner.Binding) {
-			return errors.New("Windows runtime ownership changed; preserve the protected record")
+			return errors.New("the Windows runtime ownership changed; preserve the protected record")
 		}
 		return nil
 	}
@@ -190,7 +190,7 @@ func readWindowsRuntimeOwnership(path, publisher string) (windowsRuntimeOwnershi
 	}
 	defer clear(plain)
 	if err := decodeStrict(plain, &owner); err != nil || owner.Publisher != publisher {
-		return windowsRuntimeOwnership{}, errors.New("Windows runtime ownership publisher or record is invalid")
+		return windowsRuntimeOwnership{}, errors.New("the Windows runtime ownership publisher or record is invalid")
 	}
 	return owner, nil
 }
@@ -312,7 +312,7 @@ func ResolveWindowsEndpointMaintenance(configPath, publisherSHA256 string) (Wind
 		}
 		config, err := owner.config(root)
 		if err != nil || !strings.EqualFold(dir, config.StateDirectory) {
-			return result, errors.New("Windows runtime directory does not match its protected ownership")
+			return result, errors.New("the Windows runtime directory does not match its protected ownership")
 		}
 		if manual && strings.EqualFold(result.Config.StateDirectory, dir) {
 			return result, errors.New("manual configuration overlaps a managed runtime directory")
@@ -320,7 +320,7 @@ func ResolveWindowsEndpointMaintenance(configPath, publisherSHA256 string) (Wind
 		if managedConfig != nil && strings.EqualFold(dir, managedConfig.StateDirectory) {
 			if config.RuntimeID != managedConfig.RuntimeID || config.DeviceID != managedConfig.DeviceID ||
 				config.AllowedUserSID != managedConfig.AllowedUserSID || !sameOnboardingOwner(owner.Binding, state.Binding) {
-				return result, errors.New("Windows runtime and enrollment ownership disagree")
+				return result, errors.New("the Windows runtime and enrollment ownership disagree")
 			}
 			managedFound = true
 		}

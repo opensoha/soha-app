@@ -29,7 +29,7 @@ const (
 
 var errEndpointNotEnrolled = errors.New("endpoint is awaiting enrollment")
 
-var ErrIPCUnsupported = errors.New("Soha network service is unavailable on this platform")
+var ErrIPCUnsupported = errors.New("the Soha network service is unavailable on this platform")
 
 type IPCRequest struct {
 	Onboarding    *OnboardingInput            `json:"onboarding,omitempty"`
@@ -164,7 +164,7 @@ func serveIPCConnectionWithOnboarding(parent context.Context, connection net.Con
 }
 
 func serveEndpointIPCConnection(parent context.Context, connection net.Conn, manager *Manager, logger *slog.Logger, onboarding *OnboardingService, cleanup *EndpointLocalCleanup) {
-	defer connection.Close()
+	defer func() { _ = connection.Close() }()
 	stop := context.AfterFunc(parent, func() { _ = connection.Close() })
 	defer stop()
 	deadline := time.Now().Add(ipcOperationTimeout)
@@ -419,7 +419,7 @@ func DisableManagedEndpointIPC(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer connection.Close()
+	defer func() { _ = connection.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stop()
 	_, err = exchangeIPCStatus(ctx, connection, IPCRequest{Action: ipcLocalDisable})

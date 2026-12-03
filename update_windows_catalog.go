@@ -67,7 +67,7 @@ func (provider *signedManifestProvider) fetchSignedManifest(ctx context.Context,
 func (provider *signedManifestProvider) checkWindowsInstaller(ctx context.Context, request updater.CheckRequest, release *updateManifest) (*updater.Release, error) {
 	format := provider.windowsInstallerFormat
 	if format != "exe" && format != "msi" {
-		return nil, errors.New("Windows installation channel cannot be verified")
+		return nil, errors.New("the Windows installation channel cannot be verified")
 	}
 	catalogURL := provider.manifestURL.ResolveReference(&url.URL{Path: windowsInstallerManifestName})
 	payload, err := provider.fetchSignedManifest(ctx, catalogURL)
@@ -110,13 +110,13 @@ func (provider *signedManifestProvider) selectWindowsInstaller(payload []byte, r
 		return verifiedUpdateAsset{}, err
 	}
 	if catalog.SchemaVersion != 1 || catalog.Version != release.Version || catalog.Channel != release.Channel || len(catalog.Packages) != 4 {
-		return verifiedUpdateAsset{}, errors.New("Windows installer catalog does not match the release")
+		return verifiedUpdateAsset{}, errors.New("the Windows installer catalog does not match the release")
 	}
 	packages := make(map[[2]string]verifiedUpdateAsset, len(catalog.Packages))
 	for _, item := range catalog.Packages {
 		key := [2]string{item.Architecture, item.Format}
 		if _, exists := packages[key]; exists {
-			return verifiedUpdateAsset{}, errors.New("Windows installer catalog repeats an installer")
+			return verifiedUpdateAsset{}, errors.New("the Windows installer catalog repeats an installer")
 		}
 		asset, err := provider.verifyWindowsInstallerAsset(catalog.Version, item)
 		if err != nil {
@@ -126,19 +126,19 @@ func (provider *signedManifestProvider) selectWindowsInstaller(payload []byte, r
 	}
 	asset, ok := packages[[2]string{arch, format}]
 	if !ok {
-		return verifiedUpdateAsset{}, errors.New("Windows installer catalog has no package for this installation channel")
+		return verifiedUpdateAsset{}, errors.New("the Windows installer catalog has no package for this installation channel")
 	}
 	return asset, nil
 }
 
 func (provider *signedManifestProvider) verifyWindowsInstallerAsset(version string, asset windowsInstallerAsset) (verifiedUpdateAsset, error) {
 	if (asset.Architecture != "amd64" && asset.Architecture != "arm64") || (asset.Format != "exe" && asset.Format != "msi") {
-		return verifiedUpdateAsset{}, errors.New("Windows installer catalog has an unsupported package")
+		return verifiedUpdateAsset{}, errors.New("the Windows installer catalog has an unsupported package")
 	}
 	expectedName := fmt.Sprintf("soha-app-v%s-windows-%s-installer.%s", version, asset.Architecture, asset.Format)
 	if asset.SoftwareID != "soha-app-windows-"+asset.Format || asset.Name != expectedName || !safeUpdateAssetName(asset.Name) ||
 		asset.Size <= 0 || asset.Size > maxUpdateAssetSize {
-		return verifiedUpdateAsset{}, errors.New("Windows installer catalog has invalid asset metadata")
+		return verifiedUpdateAsset{}, errors.New("the Windows installer catalog has invalid asset metadata")
 	}
 	digest, err := decodeSHA256(asset.SHA256)
 	if err != nil {

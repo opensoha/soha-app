@@ -290,13 +290,6 @@ func statusSeverity(status CheckStatus) int {
 	}
 }
 
-func statusFromError(err error) CheckStatus {
-	if err == nil {
-		return CheckOK
-	}
-	return CheckError
-}
-
 func latencyPointer(duration time.Duration) *int64 {
 	if duration < 0 {
 		duration = 0

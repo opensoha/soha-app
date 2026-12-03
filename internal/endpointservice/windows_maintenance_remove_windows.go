@@ -24,7 +24,7 @@ func CallWindowsMaintenanceIPC(ctx context.Context, action string) (Status, erro
 	if err != nil {
 		return Status{}, err
 	}
-	defer connection.Close()
+	defer func() { _ = connection.Close() }()
 	return exchangeIPCStatus(ctx, connection, IPCRequest{Action: action})
 }
 
@@ -144,12 +144,12 @@ func requireStoppedWindowsRemovalService() error {
 	if err != nil {
 		return err
 	}
-	defer manager.Disconnect()
+	defer func() { _ = manager.Disconnect() }()
 	service, err := manager.OpenService("SohaNetworkService")
 	if err != nil {
 		return err
 	}
-	defer service.Close()
+	defer func() { _ = service.Close() }()
 	status, err := service.Query()
 	if err != nil {
 		return err

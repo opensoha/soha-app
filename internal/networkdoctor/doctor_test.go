@@ -3,6 +3,7 @@ package networkdoctor
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,11 +17,6 @@ import (
 
 	"github.com/opensoha/soha-app/internal/endpointservice"
 )
-
-type fakeNetwork struct {
-	interfaces map[string]net.Interface
-	addrs      map[string][]net.Addr
-}
 
 func testInterfaces(t *testing.T, names ...string) []net.Interface {
 	t.Helper()
@@ -419,7 +415,7 @@ func TestRedactStringRemovesCredentialsAndMasksEmail(t *testing.T) {
 	input := strings.Join([]string{
 		"Authorization: Bearer abcdefghijklmnopqrstuvwxyz",
 		"Cookie: session=secret",
-		"token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue",
+		"token " + testJWTFixture(),
 		"enrollmentToken=enrollment-secret-value",
 		"authorizationToken: authorization-secret-value",
 		"handoffChallenge=handoff-secret-value",
@@ -454,6 +450,12 @@ func TestRedactStringRemovesCredentialsAndMasksEmail(t *testing.T) {
 	if !strings.Contains(output, "a***@corp.example.com") {
 		t.Fatalf("expected masked email, got %q", output)
 	}
+}
+
+func testJWTFixture() string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"1234567890"}`))
+	return header + "." + payload + ".signaturevalue"
 }
 
 func TestRedactStringRemovesQuotedJSONLogSecrets(t *testing.T) {

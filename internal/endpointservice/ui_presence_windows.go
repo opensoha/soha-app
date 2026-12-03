@@ -24,7 +24,7 @@ func NewUIProcessPresence(config Config) (*UIProcessPresence, error) {
 		return nil, nil
 	}
 	if !validWindowsUICodeIdentity(config.UICodeIdentity) || !validSID(config.AllowedUserSID) {
-		return nil, errors.New("Windows UI presence requires a trusted publisher or SHA256 identity and desktop SID")
+		return nil, errors.New("the Windows UI presence requires a trusted publisher or SHA256 identity and desktop SID")
 	}
 	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, windows.KF_FLAG_DEFAULT)
 	if err != nil {

@@ -224,8 +224,8 @@ func checkServiceReadiness() error {
 	if err != nil {
 		return err
 	}
-	defer manager.Disconnect()
-	defer service.Close()
+	defer func() { _ = manager.Disconnect() }()
+	defer func() { _ = service.Close() }()
 	if err := checkServiceImage(service); err != nil {
 		return err
 	}
@@ -250,19 +250,19 @@ func checkInstalledEnrollment(maintenance endpointservice.WindowsEndpointMainten
 	case endpointservice.WindowsMaintenanceManual, endpointservice.WindowsMaintenanceActive:
 		if maintenance.Config == nil || status.State == endpointservice.StateAwaitingEnrollment ||
 			status.RuntimeID != maintenance.Config.RuntimeID || status.DeviceID != maintenance.Config.DeviceID {
-			return errors.New("Soha Network Service runtime does not match its protected enrollment")
+			return errors.New("the Soha Network Service runtime does not match its protected enrollment")
 		}
 		return nil
 	case endpointservice.WindowsMaintenanceBootstrap, endpointservice.WindowsMaintenancePending:
 		if status.State != endpointservice.StateAwaitingEnrollment || status.Diagnostic != "" {
-			return errors.New("Soha Network Service did not enter enrollment mode")
+			return errors.New("the Soha Network Service did not enter enrollment mode")
 		}
 	case endpointservice.WindowsMaintenanceRecovery:
 		// Credential confirmation can hold the runtime lock while the
 		// protected record independently establishes recovery mode.
 		if status.State != endpointservice.StateAwaitingEnrollment ||
 			status.Diagnostic != "" && status.Diagnostic != "endpoint_credentials_recovery_required" {
-			return errors.New("Soha Network Service did not enter protected credential recovery")
+			return errors.New("the Soha Network Service did not enter protected credential recovery")
 		}
 	default:
 		return errors.New("unexpected protected enrollment mode")
@@ -281,7 +281,7 @@ func checkServiceImage(service *mgr.Service) error {
 		return err
 	}
 	if status.State != svc.Running || status.ProcessId == 0 {
-		return errors.New("Soha Network Service is not running")
+		return errors.New("the Soha Network Service is not running")
 	}
 	executable, err := os.Executable()
 	if err != nil {
@@ -291,7 +291,7 @@ func checkServiceImage(service *mgr.Service) error {
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(process)
+	defer func() { _ = windows.CloseHandle(process) }()
 
 	name := make([]uint16, 32768)
 	size := uint32(len(name))
@@ -299,7 +299,7 @@ func checkServiceImage(service *mgr.Service) error {
 		return err
 	}
 	if !strings.EqualFold(filepath.Clean(windows.UTF16ToString(name[:size])), filepath.Clean(executable)) {
-		return errors.New("Soha Network Service is running a different installed executable")
+		return errors.New("the Soha Network Service is running a different installed executable")
 	}
 	return nil
 }
@@ -476,7 +476,7 @@ func uninstallService() error {
 		return err
 	}
 	if status.State != svc.Stopped && (stopped.Win32ExitCode != 0 || stopped.ServiceSpecificExitCode != 0) {
-		return errors.New("Soha Network Service did not confirm network cleanup; keep the service for repair")
+		return errors.New("the Soha Network Service did not confirm network cleanup; keep the service for repair")
 	}
 	if err := invokeLegacyMigration("channel-removal-finalize"); err != nil {
 		return err

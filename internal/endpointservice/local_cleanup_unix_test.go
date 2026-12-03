@@ -139,7 +139,7 @@ func TestLocalDisableIPCRequiresTrustedPeerAndAnEmptyRequest(t *testing.T) {
 	exchange := func(request IPCRequest) error {
 		t.Helper()
 		server, client := net.Pipe()
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		done := make(chan struct{})

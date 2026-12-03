@@ -74,7 +74,7 @@ func runMSI(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer manager.Disconnect()
+	defer func() { _ = manager.Disconnect() }()
 	i.manager = manager
 
 	// Refuse other installers and unknown services before creating Soha
@@ -110,7 +110,7 @@ func runMSI(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(mutex)
+	defer func() { _ = windows.CloseHandle(mutex) }()
 
 	switch action {
 	case "msi-apply":
@@ -170,9 +170,9 @@ func verifyNativeArchitecture() error {
 	if err := windows.IsWow64Process2(windows.CurrentProcess(), &process, &machine); err != nil {
 		return err
 	}
-	if process != pe.IMAGE_FILE_MACHINE_UNKNOWN ||
-		!(runtime.GOARCH == "amd64" && machine == pe.IMAGE_FILE_MACHINE_AMD64 ||
-			runtime.GOARCH == "arm64" && machine == pe.IMAGE_FILE_MACHINE_ARM64) {
+	nativeArchitecture := runtime.GOARCH == "amd64" && machine == pe.IMAGE_FILE_MACHINE_AMD64 ||
+		runtime.GOARCH == "arm64" && machine == pe.IMAGE_FILE_MACHINE_ARM64
+	if process != pe.IMAGE_FILE_MACHINE_UNKNOWN || !nativeArchitecture {
 		return errors.New("MSI architecture must match native Windows architecture")
 	}
 	return nil
@@ -277,7 +277,7 @@ func (i installation) readMSIOwner() (*msiOwner, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(file, 4097))
 	if err != nil {
 		return nil, err
@@ -330,7 +330,7 @@ func (i installation) verifyMSIApplyOwnership(product string) error {
 	for _, view := range []uint32{registry.WOW64_64KEY, registry.WOW64_32KEY} {
 		key, err := registry.OpenKey(registry.LOCAL_MACHINE, legacyUninstallKey, registry.READ|view)
 		if err == nil {
-			key.Close()
+			_ = key.Close()
 			return errors.New("uninstall the existing NSIS package before installing the MSI")
 		}
 		if !errors.Is(err, os.ErrNotExist) {
@@ -423,7 +423,7 @@ func msiProductInstalled(product string) (bool, error) {
 		case "1":
 			return false, nil
 		default:
-			return false, errors.New("Windows Installer returned an unknown product state")
+			return false, errors.New("the Windows Installer returned an unknown product state")
 		}
 	case windows.ERROR_UNKNOWN_PRODUCT:
 		return false, nil

@@ -207,7 +207,7 @@ func runNativeEndpointOnboarding(call onboardingCoreCall, binding endpointservic
 		return endpointOnboardingView{}, err
 	}
 	if !remote.matches(binding, receipt) {
-		return endpointOnboardingView{}, errors.New("Core endpoint request binding changed")
+		return endpointOnboardingView{}, errors.New("the Core endpoint request binding changed")
 	}
 	local.RequestID, local.RuntimeID, local.RemoteStatus = remote.ID, remote.RuntimeID, remote.Status
 	needsBinding := receipt.RequestID == ""
@@ -231,7 +231,7 @@ func runNativeEndpointOnboarding(call onboardingCoreCall, binding endpointservic
 				return endpointOnboardingView{}, err
 			}
 			if !removed.matches(binding, endpointservice.OnboardingReceipt{RequestID: remote.ID, RuntimeID: remote.RuntimeID}) || removed.Status != "removed" {
-				return endpointOnboardingView{}, errors.New("Core did not confirm endpoint removal")
+				return endpointOnboardingView{}, errors.New("the Core did not confirm endpoint removal")
 			}
 		}
 		local.RemoteStatus = "removed"
@@ -278,7 +278,7 @@ func runNativeEndpointOnboarding(call onboardingCoreCall, binding endpointservic
 		return endpointOnboardingView{}, err
 	}
 	if authorization.Authorization == "" || !time.Now().Before(authorization.ExpiresAt) {
-		return endpointOnboardingView{}, errors.New("Core endpoint authorization expired")
+		return endpointOnboardingView{}, errors.New("the Core endpoint authorization expired")
 	}
 	local.Authorization = authorization.Authorization
 	receipt, err = send(endpointservice.OnboardingAuthorize)
@@ -324,7 +324,7 @@ func (call onboardingCoreCall) do(method, path string, input any, result any) er
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if result == nil && response.StatusCode == http.StatusNoContent {
 		if !call.current() {
 			return errors.New("app session changed")

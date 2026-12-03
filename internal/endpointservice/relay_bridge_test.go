@@ -88,7 +88,7 @@ func TestPack03UDPRelayFramingRetryAndExpiry(t *testing.T) {
 		const ticket = "raw\x00\x95ticket"
 		local := newRelayTestLoopback()
 		remote, core := net.Pipe()
-		defer core.Close()
+		defer func() { _ = core.Close() }()
 		endpoint := WireGuardRelayEndpoint{UDPAddr: "192.0.2.15:3478"}
 		scope := WireGuardPathScope{ValidUntil: time.Now().Add(3 * time.Second)}
 		opened := make(chan *LocalRelayBridge, 1)
@@ -119,7 +119,7 @@ func TestPack03UDPRelayFramingRetryAndExpiry(t *testing.T) {
 		if b == nil {
 			t.Fatal("UDP bridge did not open")
 		}
-		defer b.Close()
+		defer func() { _ = b.Close() }()
 		// Dropping the first bind must trigger the same ticket datagram again.
 		read(bind)
 		kernel := netip.MustParseAddrPort("127.0.0.1:41235")

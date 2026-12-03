@@ -164,7 +164,7 @@ func readConfigBytes(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(file, maxUIConfigSize+1))
 	if err != nil {
 		return nil, err
@@ -207,7 +207,7 @@ func (i installation) changeUIConfig(change *uiConfigChange, restore bool) error
 	if err != nil {
 		return err
 	}
-	defer os.Remove(replacement)
+	defer func() { _ = os.Remove(replacement) }()
 	latest, err := readUpgradeConfig(path)
 	if err != nil {
 		return err

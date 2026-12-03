@@ -160,12 +160,12 @@ func verifyWindowsOnboardingPeer(conn net.Conn, executable, publisher string) (o
 	if err != nil {
 		return onboardingPeer{}, err
 	}
-	defer windows.CloseHandle(process)
+	defer func() { _ = windows.CloseHandle(process) }()
 	var token windows.Token
 	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
 		return onboardingPeer{}, err
 	}
-	defer token.Close()
+	defer func() { _ = token.Close() }()
 	user, err := token.GetTokenUser()
 	if err != nil || user == nil || user.User.Sid == nil {
 		return onboardingPeer{}, errors.New("endpoint onboarding could not determine the Windows SID")
@@ -202,7 +202,7 @@ func verifyWindowsPublishedImage(executable, publisher string) error {
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(image)
+	defer func() { _ = windows.CloseHandle(image) }()
 	signer, err := authenticode.Signer(executable)
 	if err != nil || fmt.Sprintf("publisher:%x", signer.KeySHA256) != publisher {
 		return errors.New("endpoint onboarding rejected the image publisher")
@@ -216,7 +216,7 @@ func DialOnboardingIPC(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	if err := verifyHostedAliasPipeServer(conn); err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, err
 	}
 	return conn, nil

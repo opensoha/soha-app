@@ -51,8 +51,8 @@ func upgradeRuntimeQuiescent(ctx context.Context, maintenance endpointservice.Wi
 	if err != nil {
 		return err
 	}
-	defer manager.Disconnect()
-	defer service.Close()
+	defer func() { _ = manager.Disconnect() }()
+	defer func() { _ = service.Close() }()
 
 	state, err := service.Query()
 	if err != nil || state.State == svc.Stopped {

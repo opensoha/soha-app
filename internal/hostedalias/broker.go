@@ -180,7 +180,7 @@ func (b *Broker) allocate(ctx context.Context, credential string) (string, error
 	if err != nil {
 		return "", ErrAllocatorUnavailable
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxAllocatorResponseBytes+1))
 		return "", ErrAllocatorUnavailable
@@ -252,10 +252,10 @@ func validCredential(value string) bool {
 		return false
 	}
 	for _, character := range value {
-		if !(character >= 'a' && character <= 'z' ||
-			character >= 'A' && character <= 'Z' ||
-			character >= '0' && character <= '9' ||
-			character == '-' || character == '_') {
+		if (character < 'a' || character > 'z') &&
+			(character < 'A' || character > 'Z') &&
+			(character < '0' || character > '9') &&
+			character != '-' && character != '_' {
 			return false
 		}
 	}

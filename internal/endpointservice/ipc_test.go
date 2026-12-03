@@ -57,7 +57,7 @@ func TestBootstrapIPCReportsStateAndRejectsNetworkOperations(t *testing.T) {
 	t.Parallel()
 	exchange := func(action string) (Status, error) {
 		server, client := net.Pipe()
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		go serveIPCConnection(ctx, server, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))

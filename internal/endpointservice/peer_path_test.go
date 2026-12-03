@@ -166,7 +166,7 @@ func TestPack03PeerUDPRelaySwitchbackAndTLSFallback(t *testing.T) {
 					opens = append(opens, "udp")
 					remote, core := net.Pipe()
 					go func() {
-						defer core.Close()
+						defer func() { _ = core.Close() }()
 						_, _ = io.Copy(io.Discard, core)
 					}()
 					return openLocalUDPRelayBridge(ctx, relay, scope, ticket,

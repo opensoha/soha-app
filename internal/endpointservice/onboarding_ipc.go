@@ -14,7 +14,7 @@ func CallOnboardingIPC(ctx context.Context, action string, input OnboardingInput
 	if err != nil {
 		return OnboardingReceipt{}, err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}

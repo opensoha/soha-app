@@ -105,12 +105,12 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(mutex)
+	defer func() { _ = windows.CloseHandle(mutex) }()
 	manager, err := mgr.Connect()
 	if err != nil {
 		return err
 	}
-	defer manager.Disconnect()
+	defer func() { _ = manager.Disconnect() }()
 	install := installation{root: root, private: private, manager: manager}
 	if err := install.rejectMSIOwnership(); err != nil {
 		return err
@@ -264,7 +264,7 @@ func (i installation) stageCandidate(stage, preset string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(directory)
+	defer func() { _ = os.RemoveAll(directory) }()
 	if err := setDirectoryACL(directory, false); err != nil {
 		return "", err
 	}
@@ -333,7 +333,7 @@ func (i installation) switchOwnedServiceImage(previous previousService, next str
 	if err != nil {
 		return err
 	}
-	defer service.Close()
+	defer func() { _ = service.Close() }()
 	image, err := windows.UTF16PtrFromString(windows.EscapeArg(next))
 	if err != nil {
 		return err
@@ -388,7 +388,7 @@ func (i installation) loadTransaction() (*transaction, error) {
 	}
 	var tx transaction
 	err = json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&tx)
-	f.Close()
+	_ = f.Close()
 	if err != nil || !versionName.MatchString(tx.Candidate) {
 		return nil, errors.New("invalid installation transaction")
 	}
@@ -500,7 +500,7 @@ func (i installation) restorePreviousService(previous *previousService, previous
 		if err != nil {
 			return err
 		}
-		defer service.Close()
+		defer func() { _ = service.Close() }()
 		if err := eventlog.Remove(serviceName); err != nil && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 			return err
 		}
@@ -510,7 +510,7 @@ func (i installation) restorePreviousService(previous *previousService, previous
 	if err != nil {
 		return err
 	}
-	defer service.Close()
+	defer func() { _ = service.Close() }()
 	if err := service.UpdateConfig(previous.Config); err != nil {
 		return err
 	}
@@ -642,7 +642,7 @@ func (i installation) snapshotSCM(verify bool) (*previousService, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer service.Close()
+	defer func() { _ = service.Close() }()
 	conf, err := service.Config()
 	if err != nil {
 		return nil, err
@@ -686,7 +686,7 @@ func verifyRunningImage(pid uint32, expected string) error {
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(process)
+	defer func() { _ = windows.CloseHandle(process) }()
 	buffer := make([]uint16, 32768)
 	size := uint32(len(buffer))
 	if err := windows.QueryFullProcessImageName(process, 0, &buffer[0], &size); err != nil {
@@ -755,7 +755,7 @@ func readPreset(directory string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(file, 2049))
 	if err != nil {
 		return "", err
@@ -828,7 +828,7 @@ func readPayloadManifest(directory string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var hashes map[string]string
 	if err := json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&hashes); err != nil {
 		return nil, err
@@ -844,7 +844,7 @@ func fileDigest(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxInstallFileSize {
 		return "", fmt.Errorf("%s is not a bounded regular file", path)

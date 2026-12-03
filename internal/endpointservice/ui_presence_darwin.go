@@ -26,7 +26,7 @@ func parseDarwinCodeRequirement(identity string) (string, error) {
 			return "", errors.New("macOS code identity must contain a 40 or 64 character CodeDirectory hash")
 		}
 		for i := 0; i < len(hash); i++ {
-			if !((hash[i] >= '0' && hash[i] <= '9') || (hash[i] >= 'a' && hash[i] <= 'f')) {
+			if (hash[i] < '0' || hash[i] > '9') && (hash[i] < 'a' || hash[i] > 'f') {
 				return "", errors.New("macOS CodeDirectory hash must be lowercase hexadecimal")
 			}
 		}
@@ -40,12 +40,13 @@ func parseDarwinCodeRequirement(identity string) (string, error) {
 		}
 		team, bundle := value[:slash], value[slash+1:]
 		for i := 0; i < len(team); i++ {
-			if !((team[i] >= 'A' && team[i] <= 'Z') || (team[i] >= '0' && team[i] <= '9')) {
+			if (team[i] < 'A' || team[i] > 'Z') && (team[i] < '0' || team[i] > '9') {
 				return "", errors.New("macOS team ID must contain only uppercase letters and digits")
 			}
 		}
 		for i := 0; i < len(bundle); i++ {
-			if !((bundle[i] >= 'A' && bundle[i] <= 'Z') || (bundle[i] >= 'a' && bundle[i] <= 'z') || (bundle[i] >= '0' && bundle[i] <= '9') || bundle[i] == '-' || bundle[i] == '.') {
+			if (bundle[i] < 'A' || bundle[i] > 'Z') && (bundle[i] < 'a' || bundle[i] > 'z') &&
+				(bundle[i] < '0' || bundle[i] > '9') && bundle[i] != '-' && bundle[i] != '.' {
 				return "", errors.New("macOS bundle identifier contains an unsupported character")
 			}
 		}

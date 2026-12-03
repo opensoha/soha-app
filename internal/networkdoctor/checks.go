@@ -755,7 +755,7 @@ func defaultTLSProbe(ctx context.Context, rawServerURL string) (TLSProbeResult, 
 		result.Duration = time.Since(started)
 		return result, err
 	}
-	defer connection.Close()
+	defer func() { _ = connection.Close() }()
 	tlsConnection := tls.Client(connection, &tls.Config{ServerName: target.Hostname(), MinVersion: tls.VersionTLS12})
 	handshakeCtx, cancel := context.WithTimeout(ctx, defaultProbeTimeout)
 	defer cancel()
@@ -949,7 +949,7 @@ func fileSHA256(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		return "", err

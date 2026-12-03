@@ -165,7 +165,7 @@ func selectWindowsPeer(addresses []netip.Addr, port uint16, plan TunnelPlan) (ne
 	}
 	for _, candidate := range addresses {
 		address := candidate.Unmap()
-		if !(address.IsGlobalUnicast() || address.IsLoopback()) || address.Zone() != "" {
+		if (!address.IsGlobalUnicast() && !address.IsLoopback()) || address.Zone() != "" {
 			continue
 		}
 		if !slices.ContainsFunc(prefixes, func(prefix netip.Prefix) bool { return prefix.Contains(address) }) {
@@ -334,7 +334,7 @@ func (system *WindowsSystem) SetPathPeer(ctx context.Context, key string, peer *
 	system.mu.Lock()
 	defer system.mu.Unlock()
 	if system.device == nil || system.expected == nil || !system.expected.managedPaths {
-		return errors.New("Windows WireGuard path device unavailable")
+		return errors.New("the Windows WireGuard path device is unavailable")
 	}
 	var endpoint netip.AddrPort
 	if peer != nil {
@@ -365,7 +365,7 @@ func (system *WindowsSystem) SetDynamicVPNRoutes(ctx context.Context, routes []d
 	system.mu.Lock()
 	defer system.mu.Unlock()
 	if system.device == nil || system.expected == nil {
-		return errors.New("Windows dynamic VPN device unavailable")
+		return errors.New("the Windows dynamic VPN device is unavailable")
 	}
 	updated := *system.expected
 	err := setNativeDynamicRoutes(ctx, system.device, &updated, routes, func(ctx context.Context, prefix netip.Prefix, add bool) error {
