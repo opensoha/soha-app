@@ -23,7 +23,7 @@ func LinuxBootstrapUID(path string) (uint32, bool, error) {
 	if len(fields) != 3 || json.Unmarshal(raw, &enabled) != nil || !enabled ||
 		json.Unmarshal(fields["allowedUserUid"], &uid) != nil || !validOnboardingPeerID("", uid) ||
 		json.Unmarshal(fields["stateDirectory"], &directory) != nil || directory != LinuxStateDirectory {
-		return 0, true, errors.New("Linux bootstrap requires the protected state directory and one installer-selected UID")
+		return 0, true, errors.New("the Linux bootstrap requires the protected state directory and one installer-selected UID")
 	}
 	return uid, true, nil
 }

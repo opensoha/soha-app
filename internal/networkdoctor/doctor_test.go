@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/opensoha/soha-app/internal/endpointservice"
+	"github.com/opensoha/soha-app/internal/privatefile/privatefiletest"
 )
 
 func testInterfaces(t *testing.T, names ...string) []net.Interface {
@@ -574,13 +575,7 @@ func TestExportWritesRedactedStructuredLogSummary(t *testing.T) {
 	if result.FilePath == "" || result.FileName == "" {
 		t.Fatalf("expected exported file, got %+v", result)
 	}
-	info, err := os.Stat(result.FilePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 diagnostics file, got %o", info.Mode().Perm())
-	}
+	privatefiletest.AssertOwnerOnly(t, result.FilePath)
 	raw, err := os.ReadFile(result.FilePath)
 	if err != nil {
 		t.Fatal(err)

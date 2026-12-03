@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/opensoha/soha-app/internal/privatefile/privatefiletest"
 )
 
 func TestLoadMachineServerPreset(t *testing.T) {
@@ -144,6 +146,24 @@ func TestResolveServerConfigurationUsesCachedHostedAliasWithoutNetwork(t *testin
 	}
 }
 
+func TestWriteProtectedMachineStateIsOwnerOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", hostedAllocationStateFilename)
+	if err := writeProtectedFile(path, []byte("{\"credential\":\"first\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeProtectedFile(path, []byte("{\"credential\":\"second\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	privatefiletest.AssertOwnerOnly(t, path)
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(payload) != "{\"credential\":\"second\"}\n" {
+		t.Fatalf("replaced machine state = %q", payload)
+	}
+}
+
 func TestAllocateHostedAliasFirstAllocationAndCache(t *testing.T) {
 	var requests atomic.Int32
 	var seenCredential string
@@ -181,13 +201,7 @@ func TestAllocateHostedAliasFirstAllocationAndCache(t *testing.T) {
 	if requests.Load() != 1 {
 		t.Fatalf("allocator requests = %d, want 1", requests.Load())
 	}
-	info, err := os.Stat(filepath.Join(filepath.Dir(store.path), hostedAllocationStateFilename))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		t.Fatalf("allocation state permissions = %o", info.Mode().Perm())
-	}
+	privatefiletest.AssertOwnerOnly(t, filepath.Join(filepath.Dir(store.path), hostedAllocationStateFilename))
 }
 
 func TestAllocateHostedAliasRetriesWithSameCredentialAfterLostResponse(t *testing.T) {

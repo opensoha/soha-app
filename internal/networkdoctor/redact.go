@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/opensoha/soha-app/internal/endpointservice"
+	"github.com/opensoha/soha-app/internal/privatefile"
 )
 
 const (
@@ -487,7 +488,7 @@ func writeDiagnosticBundle(directory string, exportedAt time.Time, bundle map[st
 			name = fmt.Sprintf("%s-%d.json", base, attempt+1)
 		}
 		path := filepath.Join(directory, name)
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		file, err := privatefile.CreateExclusive(path, 0o600)
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}

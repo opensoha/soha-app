@@ -18,7 +18,7 @@ func LinuxManagedApp() (executable, codeIdentity string) {
 func verifyLinuxOnboardingPeer(connection net.Conn, uid uint32, executable string) (onboardingPeer, error) {
 	peer, ok := connection.(*net.UnixConn)
 	if !ok || uid == 0 {
-		return onboardingPeer{}, errors.New("Linux onboarding requires a selected user on the Unix socket")
+		return onboardingPeer{}, errors.New("the Linux onboarding socket requires a selected user")
 	}
 	control, err := peer.SyscallConn()
 	if err != nil {
@@ -29,14 +29,14 @@ func verifyLinuxOnboardingPeer(connection net.Conn, uid uint32, executable strin
 	if err := control.Control(func(fd uintptr) {
 		credentials, socketErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
 	}); err != nil || socketErr != nil || credentials == nil || credentials.Uid != uid || credentials.Pid < 1 {
-		return onboardingPeer{}, errors.New("Linux onboarding peer is not the selected desktop user")
+		return onboardingPeer{}, errors.New("the Linux onboarding peer is not the selected desktop user")
 	}
 	if err := linuxEAPProtected(executable, false); err != nil {
 		return onboardingPeer{}, err
 	}
 	installed, err := os.Lstat(executable)
 	if err != nil || !installed.Mode().IsRegular() || installed.Mode().Perm()&0o111 == 0 {
-		return onboardingPeer{}, errors.New("Linux onboarding requires the installed Soha executable")
+		return onboardingPeer{}, errors.New("the installed Soha executable is required for Linux onboarding")
 	}
 	// Keep the process directory open. A PID recycled after exit cannot change
 	// an already open procfs directory into the successor's directory.
@@ -44,17 +44,17 @@ func verifyLinuxOnboardingPeer(connection net.Conn, uid uint32, executable strin
 	if err != nil {
 		return onboardingPeer{}, err
 	}
-	defer process.Close()
+	defer func() { _ = process.Close() }()
 	fd, err := unix.Openat(int(process.Fd()), "exe", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return onboardingPeer{}, err
 	}
 	image := os.NewFile(uintptr(fd), "process executable")
-	defer image.Close()
+	defer func() { _ = image.Close() }()
 	running, err := image.Stat()
 	after, pathErr := os.Lstat(executable)
 	if err != nil || pathErr != nil || !os.SameFile(installed, running) || !os.SameFile(installed, after) {
-		return onboardingPeer{}, errors.New("Linux onboarding peer did not execute the installed Soha package")
+		return onboardingPeer{}, errors.New("the Linux onboarding peer did not execute the installed Soha package")
 	}
 	return onboardingPeer{uid: uid, executable: executable}, nil
 }

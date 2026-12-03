@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/opensoha/soha-app/internal/endpointservice"
 	"io"
 	"net/http"
 	"net/url"
@@ -19,6 +18,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/opensoha/soha-app/internal/endpointservice"
+	"github.com/opensoha/soha-app/internal/privatefile"
 )
 
 const (
@@ -138,16 +140,12 @@ func writeProtectedFile(path string, payload []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(dir, ".machine-state-*")
+	temporary, err := privatefile.CreateTemp(dir, ".machine-state-*", mode)
 	if err != nil {
 		return err
 	}
 	temporaryPath := temporary.Name()
 	defer func() { _ = os.Remove(temporaryPath) }()
-	if err := temporary.Chmod(mode); err != nil {
-		_ = temporary.Close()
-		return err
-	}
 	if _, err := temporary.Write(payload); err != nil {
 		_ = temporary.Close()
 		return err

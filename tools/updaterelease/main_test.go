@@ -209,6 +209,7 @@ func TestWindowsSignatureDownloadIncludesEveryWindowsAsset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	payload = bytes.ReplaceAll(payload, []byte("\r\n"), []byte("\n"))
 	_, job, ok := strings.Cut(string(payload), "  verify-windows-signatures:")
 	if !ok {
 		t.Fatal("missing Windows signature verification job")

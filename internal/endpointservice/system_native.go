@@ -36,6 +36,10 @@ func interfaceIPAddresses(adapter *net.Interface) ([]string, error) {
 	return slices.Compact(addresses), nil
 }
 
+func vpnNativeRouteConflict(owned, foreign netip.Prefix, defaults []string) bool {
+	return owned.Overlaps(foreign) && (foreign.Bits() <= owned.Bits() || !slices.Contains(defaults, owned.String()))
+}
+
 func endpointMatches(ctx context.Context, expected string, actual *net.UDPAddr) bool {
 	host, portRaw, err := net.SplitHostPort(expected)
 	if err != nil || actual == nil {

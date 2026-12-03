@@ -456,10 +456,6 @@ func vpnDefaultRoutes(routes []string) []string {
 	return defaults
 }
 
-func vpnNativeRouteConflict(owned, foreign netip.Prefix, defaults []string) bool {
-	return owned.Overlaps(foreign) && (foreign.Bits() <= owned.Bits() || !slices.Contains(defaults, owned.String()))
-}
-
 func retainVPNProjection(next *MihomoConfiguration, desired ConfigurationDesired, old MihomoConfiguration) error {
 	dynamic := old.dynamicVPNRoutes
 	old = withDynamicVPNRoutes(old, nil)

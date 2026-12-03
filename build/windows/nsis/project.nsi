@@ -35,7 +35,7 @@ LangString InvalidServer ${LANG_ENGLISH} "/SERVER requires a valid HTTP or HTTPS
 LangString InvalidServer ${LANG_SIMPCHINESE} "/SERVER 需要有效的 HTTP 或 HTTPS 服务器地址。"
 
 Name "${INFO_PRODUCTNAME}"
-OutFile "${ARG_SOHA_BINARY_DIR}/${INFO_PROJECTNAME}-${ARCH}-installer.exe"
+OutFile "${ARG_SOHA_BINARY_DIR}\${INFO_PROJECTNAME}-${ARCH}-installer.exe"
 InstallDir "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
 ShowInstDetails show
 ShowUninstDetails show
@@ -134,18 +134,18 @@ Section
     Call CreatePrivateStage
     SetOutPath "$Stage"
     !insertmacro wails.files
-    File "${ARG_SOHA_PAYLOAD}/soha-app-service.exe"
-    File "${ARG_SOHA_PAYLOAD}/soha-app-installer.exe"
-    File "${ARG_SOHA_PAYLOAD}/wintun.dll"
-    File "${ARG_SOHA_PAYLOAD}/network-components.json"
-    File "${ARG_SOHA_PAYLOAD}/payload.json"
+    File "${ARG_SOHA_PAYLOAD}\soha-app-service.exe"
+    File "${ARG_SOHA_PAYLOAD}\soha-app-installer.exe"
+    File "${ARG_SOHA_PAYLOAD}\wintun.dll"
+    File "${ARG_SOHA_PAYLOAD}\network-components.json"
+    File "${ARG_SOHA_PAYLOAD}\payload.json"
     SetOutPath "$Stage\mihomo"
-    File "${ARG_SOHA_PAYLOAD}/mihomo/mihomo.exe"
+    File "${ARG_SOHA_PAYLOAD}\mihomo\mihomo.exe"
     SetOutPath "$Stage\third-party"
-    File "${ARG_SOHA_PAYLOAD}/third-party/NOTICE.txt"
-    File "${ARG_SOHA_PAYLOAD}/third-party/Wintun-LICENSE.txt"
-    File "${ARG_SOHA_PAYLOAD}/third-party/mihomo-LICENSE.txt"
-    File "${ARG_SOHA_PAYLOAD}/third-party/mihomo-source.tar.gz"
+    File "${ARG_SOHA_PAYLOAD}\third-party\NOTICE.txt"
+    File "${ARG_SOHA_PAYLOAD}\third-party\Wintun-LICENSE.txt"
+    File "${ARG_SOHA_PAYLOAD}\third-party\mihomo-LICENSE.txt"
+    File "${ARG_SOHA_PAYLOAD}\third-party\mihomo-source.tar.gz"
     SetOutPath "$Stage"
 
     StrCpy $1 ""
