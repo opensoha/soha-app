@@ -2,8 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiError,
   buildWebMyAppsURL,
+  buildWebPortalPathURL,
+  buildWebSpaceURL,
   changePassword,
   createNetworkAccessGrant,
+  decidePortalInboxItem,
   deployWorkspaceHostedApp,
   getBootstrap,
   getNetworkAdmissionChoices,
@@ -13,6 +16,7 @@ import {
   getPortalColleagueApps,
   launchPortalApplication,
   listMyHostedApps,
+  listPortalInboxItems,
   loginWithProvider,
   loginWithPassword,
   logoutServer,
@@ -1008,6 +1012,104 @@ describe('API transport', () => {
     expect(() => buildWebMyAppsURL('javascript:alert(1)')).toThrow()
     expect(() => buildWebMyAppsURL('https://admin:pass@soha.example.com')).toThrow()
     expect(() => buildWebMyAppsURL('http://soha.example.com')).toThrow()
+
+    expect(buildWebSpaceURL('https://soha.example.com')).toBe('https://soha.example.com/space/office')
+    expect(buildWebSpaceURL('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080/space/office')
+    expect(() => buildWebSpaceURL('javascript:alert(1)')).toThrow()
+    expect(() => buildWebSpaceURL('http://soha.example.com')).toThrow()
+
+    expect(buildWebPortalPathURL('https://soha.example.com', '/delivery/releases/rel-1')).toBe(
+      'https://soha.example.com/delivery/releases/rel-1',
+    )
+    expect(buildWebPortalPathURL('https://soha.example.com')).toBe(
+      'https://soha.example.com/portal/inbox',
+    )
+    expect(() => buildWebPortalPathURL('https://soha.example.com', '//evil.example.com/x')).toThrow()
+    expect(() => buildWebPortalPathURL('https://soha.example.com', 'https://evil.example.com')).toThrow()
+  })
+
+  it('lists and decides portal inbox items with strict contract checks', async () => {
+    setAccessToken('access-token')
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: {
+            items: [
+              {
+                id: 'inbox-1',
+                sourceId: 'rel-1',
+                category: 'delivery',
+                subKind: 'delivery_plan',
+                title: '生产发布审批',
+                summary: '允许 payments-api v2.1 发布至 prod',
+                status: 'pending',
+                priority: 'high',
+                canApprove: true,
+                canReject: true,
+                requiresReasonOnReject: true,
+                targetPath: '/delivery/releases/rel-1',
+                createdAt: '2026-12-04T08:00:00Z',
+                requesterName: 'Alice',
+                expectedDigest: 'sha256:abc',
+              },
+            ],
+            counts: {
+              totalActionable: 1,
+              submittedPending: 0,
+              delivery: 1,
+              appHosting: 0,
+              networkAccess: 0,
+              heya: 0,
+              aiGateway: 0,
+            },
+            degradedSources: [],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: {
+            id: 'inbox-1',
+            category: 'delivery',
+            decision: 'approve',
+            status: 'approved',
+            decidedAt: '2026-12-04T08:05:00Z',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: {
+            items: [{ id: 'bad-item' }],
+            counts: { totalActionable: -1 },
+            degradedSources: [],
+          },
+        }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const list = await listPortalInboxItems({ view: 'actionable', category: 'delivery', query: 'prod', limit: 20 })
+    expect(list.counts.totalActionable).toBe(1)
+    expect(list.items[0].id).toBe('inbox-1')
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/v1/portal/inbox?category=delivery&view=actionable&query=prod&limit=20',
+    )
+
+    const decision = await decidePortalInboxItem('inbox-1', {
+      decision: 'approve',
+      expectedDigest: 'sha256:abc',
+    })
+    expect(decision.status).toBe('approved')
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/portal/inbox/inbox-1/decide')
+    expect(JSON.parse(decodedRequestBody(fetchMock.mock.calls[1][1] as RequestInit))).toEqual({
+      decision: 'approve',
+      expectedDigest: 'sha256:abc',
+    })
+
+    await expect(listPortalInboxItems()).rejects.toMatchObject({
+      code: 'response_contract_mismatch',
+    })
   })
 })
 

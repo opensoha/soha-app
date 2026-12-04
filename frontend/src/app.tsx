@@ -3,13 +3,17 @@ import { AdmissionContinuity } from "@/admission-continuity"
 import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import {
   AppstoreOutlined,
+  CloudDownloadOutlined,
+  EnvironmentOutlined,
   GlobalOutlined,
   HomeOutlined,
+  InboxOutlined,
   LogoutOutlined,
+  MessageOutlined,
   ReloadOutlined,
+  RobotOutlined,
   SettingOutlined,
   UserOutlined,
-  CommentOutlined,
 } from '@ant-design/icons'
 import { Alert, App, Avatar, Badge, Button, Result, Spin, Tooltip } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -25,7 +29,9 @@ import {
 } from 'react-router-dom'
 import {
   ApiError,
+  buildWebSpaceURL,
   getBootstrap,
+  listPortalInboxItems,
   logoutServer,
   registerEndpointDevice,
   restoreSession,
@@ -34,6 +40,7 @@ import {
 import { applyBranding } from '@/branding'
 import { useText } from '@/i18n'
 import { AssistantPage } from '@/assistant'
+import { InboxPage } from '@/inbox-page'
 import { MeshCompanion } from '@/mesh-companion'
 import {
   checkServer,
@@ -78,6 +85,7 @@ export function DesktopApp({ initialEntries }: { initialEntries?: string[] } = {
             <Route element={<DesktopShell />}>
               <Route path="/home" element={<HomePage />} />
               <Route path="/portal" element={<PortalPage />} />
+              <Route path="/inbox" element={<InboxPage />} />
               <Route path="/chat" element={<AssistantPage ordinary />} />
               <Route path="/assistant" element={<AssistantPage />} />
               <Route path="/portal/applications/:applicationId" element={<PortalApplicationPage />} />
@@ -372,11 +380,60 @@ function DesktopShell() {
     navigate('/login', { replace: true })
   }
 
+  const permissionKeys = bootstrap?.permissionSnapshot.permissionKeys ?? []
+  const canAccessPortal = permissionKeys.includes('identity.portal.view')
+  const canChat = permissionKeys.includes('observe.ai.chat')
+  const inboxSummary = useQuery({
+    queryKey: ['portal', 'inbox', 'summary'],
+    queryFn: () => listPortalInboxItems({ view: 'actionable', limit: 1 }),
+    enabled: Boolean(session && canAccessPortal),
+    staleTime: 60_000,
+    retry: false,
+  })
+  const actionableInboxCount = inboxSummary.data?.counts.totalActionable ?? 0
+
+  const openSpaceMapInBrowser = () => {
+    const serverURL = host?.serverUrl || ''
+    if (!serverURL) {
+      message.error(text.spaceMapOpenFailed)
+      return
+    }
+    try {
+      const spaceURL = buildWebSpaceURL(serverURL)
+      void openBrowserURL(spaceURL).catch(() => message.error(text.spaceMapOpenFailed))
+    } catch {
+      message.error(text.spaceMapOpenFailed)
+    }
+  }
+
   const navigation = [
     { path: '/home', label: text.home, icon: <HomeOutlined /> },
     { path: '/portal', label: text.portal, icon: <AppstoreOutlined /> },
-    ...(bootstrap?.permissionSnapshot.permissionKeys.includes('observe.ai.chat') ? [{ path: '/chat', label: 'Chat', icon: <CommentOutlined /> }, { path: '/assistant', label: text.assistant, icon: <CommentOutlined /> }] : []),
-    { path: '/software', label: text.software, icon: <AppstoreOutlined /> },
+    ...(canAccessPortal
+      ? [
+          {
+            path: '/inbox',
+            label: text.inbox,
+            icon: (
+              <Badge
+                className="nav-inbox-badge"
+                count={actionableInboxCount}
+                overflowCount={99}
+                size="small"
+              >
+                <InboxOutlined />
+              </Badge>
+            ),
+          },
+        ]
+      : []),
+    ...(canChat
+      ? [
+          { path: '/chat', label: text.chat, icon: <MessageOutlined /> },
+          { path: '/assistant', label: text.assistant, icon: <RobotOutlined /> },
+        ]
+      : []),
+    { path: '/software', label: text.software, icon: <CloudDownloadOutlined /> },
     { path: '/network', label: text.network, icon: <GlobalOutlined /> },
     { path: '/profile', label: text.profile, icon: <UserOutlined /> },
     {
@@ -421,6 +478,19 @@ function DesktopShell() {
               <span>{item.label}</span>
             </NavLink>
           ))}
+          {canAccessPortal ? (
+            <Tooltip placement="right" title={text.spaceMapTooltip}>
+              <button
+                aria-label={text.spaceMapTooltip}
+                className="nav-item nav-item-action"
+                onClick={openSpaceMapInBrowser}
+                type="button"
+              >
+                <EnvironmentOutlined />
+                <span>{text.spaceMap}</span>
+              </button>
+            </Tooltip>
+          ) : null}
         </nav>
         <div className="sidebar-footer">
           <div className="user-card">

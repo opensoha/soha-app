@@ -26,6 +26,8 @@ import {
   createVPNIntent,
   getPortalBootstrap,
   getProfile,
+  listPortalInboxItems,
+  decidePortalInboxItem,
   loginWithProvider,
   loginWithPassword,
   logoutServer,
@@ -210,6 +212,20 @@ vi.mock("@/api", async (importOriginal) => {
     changePassword: vi.fn(),
     getPortalApplication: vi.fn(),
     getPortalBootstrap: vi.fn(),
+    listPortalInboxItems: vi.fn().mockResolvedValue({
+      items: [],
+      counts: {
+        totalActionable: 0,
+        submittedPending: 0,
+        delivery: 0,
+        appHosting: 0,
+        networkAccess: 0,
+        heya: 0,
+        aiGateway: 0,
+      },
+      degradedSources: [],
+    }),
+    decidePortalInboxItem: vi.fn(),
     getPortalColleagueApps: vi
       .fn()
       .mockResolvedValue({ items: [], authors: [], myAppsCount: 0, total: 0 }),
@@ -450,6 +466,20 @@ describe("desktop app", () => {
       items: [],
       unreadCount: 0,
     });
+    vi.mocked(listPortalInboxItems).mockResolvedValue({
+      items: [],
+      counts: {
+        totalActionable: 0,
+        submittedPending: 0,
+        delivery: 0,
+        appHosting: 0,
+        networkAccess: 0,
+        heya: 0,
+        aiGateway: 0,
+      },
+      degradedSources: [],
+    });
+    vi.mocked(decidePortalInboxItem).mockReset();
     vi.mocked(getLoginOptions).mockResolvedValue({
       localPasswordLoginEnabled: true,
       verification: { sliderEnabled: false },
@@ -2482,6 +2512,201 @@ describe("desktop app", () => {
       container.querySelector(".ant-progress")?.getAttribute("aria-label"),
     ).toBe("安装失败");
     expect(getSoftwareTask).toHaveBeenCalledOnce();
+  });
+
+  it("localizes Chat, uses distinct nav icons, and gates Portal Inbox & Space Map on identity.portal.view", async () => {
+    vi.mocked(getBootstrap).mockResolvedValue({
+      user: principal,
+      currentUser: principal,
+      permissionSnapshot: {
+        permissionKeys: ["observe.ai.chat"],
+      },
+      branding: {},
+    });
+
+    await renderAppToHome();
+    const navLinks = Array.from(container.querySelectorAll("nav a.nav-item"));
+    const navLabels = navLinks.map(
+      (link) => link.querySelector("span:last-child")?.textContent?.trim() || "",
+    );
+    expect(navLabels).toContain("对话");
+    expect(navLabels).toContain("Heya");
+    expect(navLabels).not.toContain("Chat");
+    expect(navLabels).not.toContain("待办收件箱");
+    expect(findButton(container, "空间工作台")).toBeNull();
+
+    const iconClassOf = (label: string) => {
+      const link = navLinks.find(
+        (candidate) =>
+          candidate.querySelector("span:last-child")?.textContent?.trim() === label,
+      );
+      const icon = link?.querySelector(".anticon");
+      return Array.from(icon?.classList ?? []).find((name) =>
+        name.startsWith("anticon-"),
+      );
+    };
+    expect(iconClassOf("对话")).toBe("anticon-message");
+    expect(iconClassOf("Heya")).toBe("anticon-robot");
+    expect(iconClassOf("应用门户")).toBe("anticon-appstore");
+    expect(iconClassOf("软件库")).toBe("anticon-cloud-download");
+    expect(iconClassOf("对话")).not.toBe(iconClassOf("Heya"));
+    expect(iconClassOf("应用门户")).not.toBe(iconClassOf("软件库"));
+
+    await act(async () => useAppStore.getState().setLocale("en_US"));
+    await waitForUI(() => {
+      const enLabels = Array.from(
+        container.querySelectorAll("nav .nav-item > span:last-child"),
+      ).map((item) => item.textContent?.trim());
+      expect(enLabels).toContain("Chat");
+      expect(enLabels).toContain("Heya");
+    });
+  });
+
+  it("opens 3D Space Map in external browser and handles Portal Inbox approvals when identity.portal.view is granted", async () => {
+    const actionableItem = {
+      id: "inbox-rel-1",
+      sourceId: "rel-1",
+      category: "delivery" as const,
+      subKind: "delivery_plan",
+      title: "批准生产发布 orders-api",
+      summary: "目标环境 prod-cn-east",
+      status: "pending" as const,
+      priority: "urgent" as const,
+      riskLevel: "high" as const,
+      canApprove: true,
+      canReject: true,
+      requiresReasonOnReject: true,
+      targetPath: "/delivery/releases/rel-1",
+      createdAt: "2026-12-04T09:00:00Z",
+      requesterId: "user-2",
+      requesterName: "Bob",
+      resourceName: "orders-api",
+      environmentOrScope: "prod",
+      expectedDigest: "sha256:digest1",
+    };
+
+    vi.mocked(getBootstrap).mockResolvedValue({
+      user: principal,
+      currentUser: principal,
+      permissionSnapshot: {
+        permissionKeys: ["identity.portal.view"],
+      },
+      branding: {},
+    });
+    vi.mocked(listPortalInboxItems).mockResolvedValue({
+      items: [actionableItem],
+      counts: {
+        totalActionable: 3,
+        submittedPending: 1,
+        delivery: 2,
+        appHosting: 1,
+        networkAccess: 0,
+        heya: 0,
+        aiGateway: 0,
+      },
+      degradedSources: [],
+    });
+    vi.mocked(decidePortalInboxItem).mockResolvedValue({
+      id: "inbox-rel-1",
+      category: "delivery",
+      decision: "approve",
+      status: "approved",
+      decidedAt: "2026-12-04T09:10:00Z",
+    });
+
+    await renderAppToHome();
+
+    await waitForUI(() => {
+      expect(container.querySelector(".nav-inbox-badge")?.textContent).toContain("3");
+    });
+
+    const spaceButton = findButton(container, "空间工作台");
+    expect(spaceButton).not.toBeNull();
+    await act(async () => spaceButton?.click());
+    expect(openBrowserURL).toHaveBeenCalledWith(
+      "https://soha.example.com/space/office",
+    );
+
+    const inboxLink = Array.from(
+      container.querySelectorAll<HTMLAnchorElement>("nav a.nav-item"),
+    ).find(
+      (candidate) =>
+        candidate.querySelector(":scope > span:last-child")?.textContent?.trim() ===
+        "待办收件箱",
+    );
+    expect(inboxLink).toBeDefined();
+    await act(async () => inboxLink?.click());
+
+    await waitForUI(() =>
+      expect(container.textContent).toContain("批准生产发布 orders-api"),
+    );
+    expect(container.textContent).toContain("Bob");
+
+    await act(async () => findButton(container, "在浏览器查看详情")?.click());
+    expect(openBrowserURL).toHaveBeenCalledWith(
+      "https://soha.example.com/delivery/releases/rel-1",
+    );
+
+    await act(async () => findButton(container, "批准")?.click());
+    await waitForUI(() =>
+      expect(decidePortalInboxItem).toHaveBeenCalledWith("inbox-rel-1", {
+        decision: "approve",
+        expectedDigest: "sha256:digest1",
+      }),
+    );
+  });
+
+  it("renders error retry and empty states for Portal Inbox", async () => {
+    vi.mocked(getBootstrap).mockResolvedValue({
+      user: principal,
+      currentUser: principal,
+      permissionSnapshot: {
+        permissionKeys: ["identity.portal.view"],
+      },
+      branding: {},
+    });
+    const emptyInbox = {
+      items: [],
+      counts: {
+        totalActionable: 0,
+        submittedPending: 0,
+        delivery: 0,
+        appHosting: 0,
+        networkAccess: 0,
+        heya: 0,
+        aiGateway: 0,
+      },
+      degradedSources: [],
+    };
+    let pageCalls = 0;
+    vi.mocked(listPortalInboxItems).mockImplementation(async (params) => {
+      if (params?.limit === 1) return emptyInbox;
+      pageCalls += 1;
+      if (pageCalls === 1) {
+        throw new ApiError(503, "unavailable", "收件箱聚合暂不可用");
+      }
+      return emptyInbox;
+    });
+
+    await renderAppToHome();
+    const inboxLink = Array.from(
+      container.querySelectorAll<HTMLAnchorElement>("nav a.nav-item"),
+    ).find(
+      (candidate) =>
+        candidate.querySelector(":scope > span:last-child")?.textContent?.trim() ===
+        "待办收件箱",
+    );
+    expect(inboxLink).toBeDefined();
+    await act(async () => inboxLink?.click());
+    await waitForUI(() =>
+      expect(container.textContent).toContain("无法加载待办收件箱"),
+    );
+    expect(container.textContent).toContain("收件箱聚合暂不可用");
+
+    await act(async () => findButton(container, "重试")?.click());
+    await waitForUI(() =>
+      expect(container.textContent).toContain("当前没有待你处理的审批或协同事项"),
+    );
   });
 });
 

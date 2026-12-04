@@ -710,3 +710,79 @@ export interface WorkspaceHostedAppDeploymentResult {
   revision: HostedAppRevision
   created: boolean
 }
+
+export type PortalInboxCategory = 'delivery' | 'app_hosting' | 'network_access' | 'heya' | 'ai_gateway'
+export type PortalInboxView = 'actionable' | 'submitted' | 'all'
+export type PortalInboxItemStatus = 'pending' | 'approved' | 'rejected' | 'replied' | 'invalidated' | 'expired'
+export type PortalInboxItemPriority = 'normal' | 'high' | 'urgent'
+export type PortalInboxItemRiskLevel = 'low' | 'medium' | 'high' | 'critical'
+export type PortalInboxDecisionAction = 'approve' | 'reject' | 'reply'
+
+export interface PortalInboxMetadataEntry {
+  key: string
+  label: string
+  value: string
+}
+
+export interface PortalInboxItem {
+  id: string
+  sourceId: string
+  category: PortalInboxCategory
+  subKind: string
+  title: string
+  summary: string
+  status: PortalInboxItemStatus
+  priority: PortalInboxItemPriority
+  canApprove: boolean
+  canReject: boolean
+  requiresReasonOnReject: boolean
+  targetPath: string
+  createdAt: string
+  requesterId?: string
+  requesterName?: string
+  requesterDepartment?: string
+  resourceName?: string
+  environmentOrScope?: string
+  riskLevel?: PortalInboxItemRiskLevel
+  canReply?: boolean
+  expectedDigest?: string
+  metadata?: PortalInboxMetadataEntry[]
+  expiresAt?: string
+}
+
+export interface PortalInboxCounts {
+  totalActionable: number
+  submittedPending: number
+  delivery: number
+  appHosting: number
+  networkAccess: number
+  heya: number
+  aiGateway: number
+}
+
+export interface PortalInboxDegradedSource {
+  category: PortalInboxCategory
+  reason: string
+}
+
+export interface PortalInboxList {
+  items: PortalInboxItem[]
+  counts: PortalInboxCounts
+  degradedSources: PortalInboxDegradedSource[]
+}
+
+export interface PortalInboxDecisionInput {
+  decision: PortalInboxDecisionAction
+  reason?: string
+  replyContent?: string
+  expectedDigest?: string
+}
+
+export interface PortalInboxDecisionResult {
+  id: string
+  category: PortalInboxCategory
+  decision: PortalInboxDecisionAction
+  status: PortalInboxItemStatus
+  decidedAt: string
+  message?: string
+}
