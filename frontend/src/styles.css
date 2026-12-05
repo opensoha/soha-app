@@ -382,6 +382,19 @@ input {
   font-weight: 600;
 }
 
+.nav-item-action {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.nav-item-action:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
 .sidebar-footer {
   margin-top: auto;
   padding-top: 14px;
@@ -1126,3 +1139,90 @@ input {
 :root[data-theme="dark"] .vpn-entrance-latency[data-bars="3"] { color: #75e0a7; }
 :root[data-theme="dark"] .vpn-entrance-latency[data-bars="2"] { color: #fec84b; }
 :root[data-theme="dark"] .vpn-entrance-latency[data-bars="1"] { color: #fda29b; }
+
+.inbox-toolbar {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.inbox-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.inbox-toolbar-row > .ant-input-affix-wrapper {
+  flex: 1 1 220px;
+}
+
+.inbox-categories {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.inbox-degraded-alert {
+  margin-bottom: 14px;
+}
+
+.inbox-list {
+  display: grid;
+  gap: 12px;
+}
+
+.inbox-card {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.inbox-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inbox-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.inbox-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.inbox-card-summary {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.inbox-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.inbox-card-actions {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.inbox-draft-box {
+  display: grid;
+  gap: 8px;
+}

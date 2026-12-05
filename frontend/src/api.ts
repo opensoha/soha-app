@@ -31,6 +31,19 @@ import type {
   PortalHostedAppAuthorSummary,
   PortalHostedAppCatalog,
   PortalHostedAppItem,
+  PortalInboxCategory,
+  PortalInboxCounts,
+  PortalInboxDecisionAction,
+  PortalInboxDecisionInput,
+  PortalInboxDecisionResult,
+  PortalInboxDegradedSource,
+  PortalInboxItem,
+  PortalInboxItemPriority,
+  PortalInboxItemRiskLevel,
+  PortalInboxItemStatus,
+  PortalInboxList,
+  PortalInboxMetadataEntry,
+  PortalInboxView,
   PortalLaunchDecision,
   Principal,
   ProfileUpdate,
@@ -496,7 +509,7 @@ export function validateExternalHostedAppURL(
   return normalized;
 }
 
-export function buildWebMyAppsURL(serverURL: string): string {
+function buildWebRouteURL(serverURL: string, path: string): string {
   if (typeof serverURL !== "string") {
     throw new ApiError(400, "invalid_server_url", "Invalid Soha server URL");
   }
@@ -522,7 +535,75 @@ export function buildWebMyAppsURL(serverURL: string): string {
   ) {
     throw new ApiError(400, "invalid_server_url", "Invalid Soha server URL");
   }
-  return new URL("/portal/my-apps", server.origin).toString();
+  if (
+    typeof path !== "string" ||
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    path.length > 1024 ||
+    /[\\\r\n\t]/.test(path)
+  ) {
+    throw new ApiError(400, "invalid_web_path", "Invalid Soha web path");
+  }
+  const resolved = new URL(path, server.origin);
+  if (resolved.origin !== server.origin) {
+    throw new ApiError(400, "invalid_web_path", "Invalid Soha web path");
+  }
+  return resolved.toString();
+}
+
+export function buildWebMyAppsURL(serverURL: string): string {
+  return buildWebRouteURL(serverURL, "/portal/my-apps");
+}
+
+export function buildWebSpaceURL(serverURL: string): string {
+  return buildWebRouteURL(serverURL, "/space/office");
+}
+
+export function buildWebPortalPathURL(
+  serverURL: string,
+  targetPath = "/portal/inbox",
+): string {
+  return buildWebRouteURL(serverURL, targetPath);
+}
+
+export async function listPortalInboxItems(params?: {
+  category?: PortalInboxCategory;
+  view?: PortalInboxView;
+  query?: string;
+  limit?: number;
+}): Promise<PortalInboxList> {
+  const searchParams = new URLSearchParams();
+  if (params?.category) searchParams.set("category", params.category);
+  if (params?.view) searchParams.set("view", params.view);
+  const query = params?.query?.trim();
+  if (query) searchParams.set("query", query);
+  if (typeof params?.limit === "number") {
+    searchParams.set("limit", String(params.limit));
+  }
+  const suffix = searchParams.toString();
+  const data = envelopeData(
+    await request(`/portal/inbox${suffix ? `?${suffix}` : ""}`),
+  );
+  if (!isPortalInboxList(data)) throw contractError();
+  return data;
+}
+
+export async function decidePortalInboxItem(
+  itemId: string,
+  input: PortalInboxDecisionInput,
+): Promise<PortalInboxDecisionResult> {
+  const trimmedId = itemId.trim();
+  if (!trimmedId || trimmedId.length > 128) {
+    throw new ApiError(400, "invalid_argument", "Invalid inbox item ID");
+  }
+  const data = envelopeData(
+    await request(`/portal/inbox/${encodeURIComponent(trimmedId)}/decide`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  );
+  if (!isPortalInboxDecisionResult(data)) throw contractError();
+  return data;
 }
 
 async function request(
@@ -1393,5 +1474,166 @@ function isWorkspaceHostedAppDeploymentResult(
     isHostedAppRevision(value.revision) &&
     typeof value.created === "boolean" &&
     value.revision.appId === value.app.id
+  );
+}
+
+const portalInboxCategories: readonly PortalInboxCategory[] = [
+  "delivery",
+  "app_hosting",
+  "network_access",
+  "heya",
+  "ai_gateway",
+];
+const portalInboxStatuses: readonly PortalInboxItemStatus[] = [
+  "pending",
+  "approved",
+  "rejected",
+  "replied",
+  "invalidated",
+  "expired",
+];
+const portalInboxPriorities: readonly PortalInboxItemPriority[] = [
+  "normal",
+  "high",
+  "urgent",
+];
+const portalInboxRiskLevels: readonly PortalInboxItemRiskLevel[] = [
+  "low",
+  "medium",
+  "high",
+  "critical",
+];
+const portalInboxDecisionActions: readonly PortalInboxDecisionAction[] = [
+  "approve",
+  "reject",
+  "reply",
+];
+
+function isPortalInboxCategory(value: unknown): value is PortalInboxCategory {
+  return (
+    typeof value === "string" &&
+    (portalInboxCategories as readonly string[]).includes(value)
+  );
+}
+
+function isPortalInboxStatus(value: unknown): value is PortalInboxItemStatus {
+  return (
+    typeof value === "string" &&
+    (portalInboxStatuses as readonly string[]).includes(value)
+  );
+}
+
+function isPortalInboxPriority(value: unknown): value is PortalInboxItemPriority {
+  return (
+    typeof value === "string" &&
+    (portalInboxPriorities as readonly string[]).includes(value)
+  );
+}
+
+function isPortalInboxRiskLevel(value: unknown): value is PortalInboxItemRiskLevel {
+  return (
+    typeof value === "string" &&
+    (portalInboxRiskLevels as readonly string[]).includes(value)
+  );
+}
+
+function isPortalInboxDecisionAction(
+  value: unknown,
+): value is PortalInboxDecisionAction {
+  return (
+    typeof value === "string" &&
+    (portalInboxDecisionActions as readonly string[]).includes(value)
+  );
+}
+
+function isPortalInboxMetadataEntry(
+  value: unknown,
+): value is PortalInboxMetadataEntry {
+  return (
+    isRecord(value) &&
+    typeof value.key === "string" &&
+    typeof value.label === "string" &&
+    typeof value.value === "string"
+  );
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isPortalInboxCounts(value: unknown): value is PortalInboxCounts {
+  return (
+    isRecord(value) &&
+    isNonNegativeInt(value.totalActionable) &&
+    isNonNegativeInt(value.submittedPending) &&
+    isNonNegativeInt(value.delivery) &&
+    isNonNegativeInt(value.appHosting) &&
+    isNonNegativeInt(value.networkAccess) &&
+    isNonNegativeInt(value.heya) &&
+    isNonNegativeInt(value.aiGateway)
+  );
+}
+
+function isPortalInboxDegradedSource(
+  value: unknown,
+): value is PortalInboxDegradedSource {
+  return (
+    isRecord(value) &&
+    isPortalInboxCategory(value.category) &&
+    typeof value.reason === "string"
+  );
+}
+
+function isPortalInboxItem(value: unknown): value is PortalInboxItem {
+  return (
+    isRecord(value) &&
+    hasNonEmptyStrings(value, ["id", "sourceId", "subKind", "title", "createdAt"]) &&
+    typeof value.summary === "string" &&
+    typeof value.targetPath === "string" &&
+    isPortalInboxCategory(value.category) &&
+    isPortalInboxStatus(value.status) &&
+    isPortalInboxPriority(value.priority) &&
+    typeof value.canApprove === "boolean" &&
+    typeof value.canReject === "boolean" &&
+    typeof value.requiresReasonOnReject === "boolean" &&
+    isOptionalString(value.requesterId) &&
+    isOptionalString(value.requesterName) &&
+    isOptionalString(value.requesterDepartment) &&
+    isOptionalString(value.resourceName) &&
+    isOptionalString(value.environmentOrScope) &&
+    (value.riskLevel === undefined || isPortalInboxRiskLevel(value.riskLevel)) &&
+    (value.canReply === undefined || typeof value.canReply === "boolean") &&
+    isOptionalString(value.expectedDigest) &&
+    (value.metadata === undefined ||
+      (Array.isArray(value.metadata) &&
+        value.metadata.length <= 50 &&
+        value.metadata.every(isPortalInboxMetadataEntry))) &&
+    isOptionalString(value.expiresAt)
+  );
+}
+
+function isPortalInboxList(value: unknown): value is PortalInboxList {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.items) &&
+    value.items.length <= 200 &&
+    value.items.every(isPortalInboxItem) &&
+    isPortalInboxCounts(value.counts) &&
+    Array.isArray(value.degradedSources) &&
+    value.degradedSources.length <= 20 &&
+    value.degradedSources.every(isPortalInboxDegradedSource)
+  );
+}
+
+function isPortalInboxDecisionResult(
+  value: unknown,
+): value is PortalInboxDecisionResult {
+  return (
+    isRecord(value) &&
+    hasNonEmptyStrings(value, ["id", "decidedAt"]) &&
+    isPortalInboxCategory(value.category) &&
+    isPortalInboxDecisionAction(value.decision) &&
+    isPortalInboxStatus(value.status) &&
+    isOptionalString(value.message)
   );
 }
